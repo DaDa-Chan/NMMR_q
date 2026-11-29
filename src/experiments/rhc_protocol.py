@@ -47,9 +47,9 @@ from src.experiments.sgd_experiment_protocol import (
 from src.models.experiment_common import output_clip_levels
 from src.utils import get_device, make_seed_bundle
 
-NEURAL_METHODS = ("nmmr_v", "nmmr_u", "nmmr_c", "nmmr_u_clip")
+NEURAL_METHODS = ("nmmr_v", "nmmr_u", "nmmr_c", "nmmr_u_clip", "nmmr_c_noclip")
 ALL_METHODS = NEURAL_METHODS + ("parametric_proximal",)
-CONFIG_SOURCE = {"nmmr_v": "V", "nmmr_c": "V", "nmmr_u": "U", "nmmr_u_clip": "U"}
+CONFIG_SOURCE = {"nmmr_v": "V", "nmmr_c": "V", "nmmr_u": "U", "nmmr_u_clip": "U", "nmmr_c_noclip": "V"}
 H_CLIP_RHC = 60.0
 DEFAULT_N_SPLITS = 5
 

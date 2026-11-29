@@ -447,7 +447,7 @@ def decide_coverage_decline(cov: pd.DataFrame, method: str = "nmmr_v") -> Decisi
 # E1 mechanism metrics (from saved predictions)
 # ---------------------------------------------------------------------------
 
-E1_METHODS: Tuple[str, ...] = ("oracle", "nmmr_c", "nmmr_v", "nmmr_u", "nmmr_u_clip", "nmmr_v_clip")
+E1_METHODS: Tuple[str, ...] = ("oracle", "nmmr_c", "nmmr_v", "nmmr_u", "nmmr_u_clip", "nmmr_v_clip", "nmmr_c_noclip")
 
 
 def e1_mechanism_table(effect: pd.DataFrame, scenario_spec, methods: Iterable[str] = E1_METHODS) -> pd.DataFrame:

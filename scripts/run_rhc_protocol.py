@@ -9,6 +9,10 @@ configurations chosen in stage 0, then the DML median combination.
     python scripts/run_rhc_protocol.py --fold_selected_dirs results/rhc_tuning_strict/fold{1..5} \
         --out_dir results/rhc_strict --base_seed 20261127 --repetitions 0
 
+    # sensitivity: refit without given rows of the raw file (0-based row numbers)
+    python scripts/run_rhc_protocol.py --selected_dir results/rhc_tuning_v2 \
+        --out_dir results/rhc_drop_alb --base_seed 20261127 --repetitions 0-19 --exclude_rows 4197
+
     # only (re)write the combined table
     python scripts/run_rhc_protocol.py --out_dir results/rhc_main --combine_only
 
@@ -50,13 +54,23 @@ def main() -> None:
     p.add_argument("--methods", default=",".join(P.ALL_METHODS))
     p.add_argument("--n_splits", type=int, default=P.DEFAULT_N_SPLITS)
     p.add_argument("--combine_only", action="store_true")
+    p.add_argument("--exclude_rows", default="",
+                   help="comma-separated 0-based row numbers of the raw file to drop before the analysis")
     args = p.parse_args()
 
     if not args.combine_only:
         if args.base_seed is None:
             p.error("--base_seed is required")
+        frame = build_rhc_frame()
+        exclude = [int(s) for s in args.exclude_rows.split(",") if s.strip()]
+        if exclude:
+            missing = [r for r in exclude if r not in frame.index]
+            if missing:
+                p.error(f"--exclude_rows: rows {missing} not in the data")
+            frame = frame.drop(index=exclude)
+            print(f"excluded rows {exclude}; n = {len(frame)}")
         P.run_rhc_protocol(
-            build_rhc_frame(), args.out_dir, args.base_seed, parse_repetitions(args.repetitions),
+            frame, args.out_dir, args.base_seed, parse_repetitions(args.repetitions),
             [m.strip() for m in args.methods.split(",") if m.strip()], selected_dir=args.selected_dir,
             fold_selected_dirs=args.fold_selected_dirs, n_splits=args.n_splits,
         )
