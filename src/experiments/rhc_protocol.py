@@ -37,7 +37,7 @@ import numpy as np
 import pandas as pd
 
 from src.data.ate.rhc_protocol_data import (
-    RHCFrameDataset, W_COLUMNS, X_COLUMNS, Z_COLUMNS, transformed_dataset,
+    RHCFrameDataset, W_COLUMNS, Z_COLUMNS, transformed_dataset,
 )
 from src.experiments.effects import compute_effect_scores, compute_influence_ci
 from src.experiments.rhc_tuning import _git_commit, frame_fingerprint, load_selected
@@ -225,7 +225,7 @@ def fit_parametric(fold_datasets: List[RHCFrameDataset], splits, n: int, q_form:
     for k, ((train_idx, eval_idx), ds) in enumerate(zip(splits, fold_datasets), start=1):
         df = ds.data
         model = ProximalLinearModel(df.iloc[train_idx], z_cols=Z_COLUMNS, w_cols=W_COLUMNS,
-                                    x_cols=X_COLUMNS, q_form=q_form)
+                                    x_cols=ds.x_cols, q_form=q_form)
         b_hat, used_lstsq = model.solve_h()
         t_hat, converged, message, residual = model.solve_q()
         if not converged:
@@ -293,8 +293,9 @@ def run_rhc_protocol(frame: pd.DataFrame, out_dir: Path, base_seed: int, repetit
                      fold_selected_dirs: Optional[Sequence[Path]] = None,
                      n_splits: int = DEFAULT_N_SPLITS, parametric_q_form: str = "arm_specific",
                      device: Any = None, log: Callable[[str], None] = print,
-                     x_weights: Optional[str] = None) -> pd.DataFrame:
+                     x_weights: Optional[str] = None, x_set: Optional[str] = None) -> pd.DataFrame:
     """
+    ``x_set`` only labels the run config (the covariates are those of ``frame``).
     Run the given repetitions and methods; results go to ``results.csv``,
     out-of-fold predictions to ``predictions/rep{r:03d}/{method}.npz`` and fold
     diagnostics to ``predictions/rep{r:03d}/{method}_folds.csv``. Returns the results table.
@@ -327,6 +328,8 @@ def run_rhc_protocol(frame: pd.DataFrame, out_dir: Path, base_seed: int, repetit
     }
     if x_weights is not None:  # recorded only when used, so earlier run configs still match
         run_config["x_weights"] = x_weights
+    if x_set is not None and x_set != "all67":
+        run_config["x_set"] = x_set
     config_path = out_dir / "run_config.json"
     if config_path.exists():
         previous = json.loads(config_path.read_text())

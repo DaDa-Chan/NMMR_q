@@ -26,7 +26,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.data.ate.rhc_protocol_data import RHCFrameDataset, build_rhc_frame  # noqa: E402
+from src.data.ate.rhc_protocol_data import DEFAULT_X_SET, X_SETS, RHCFrameDataset, build_rhc_frame  # noqa: E402
 from src.experiments import rhc_tuning as T  # noqa: E402
 from src.experiments.rhc_protocol import DEFAULT_N_SPLITS, repetition_seeds  # noqa: E402
 from src.experiments.sgd_experiment_protocol import build_fold_plan  # noqa: E402
@@ -47,6 +47,8 @@ def main() -> None:
     p.add_argument("--n_splits", type=int, default=DEFAULT_N_SPLITS)
     p.add_argument("--kernel_form", default="joint", choices=["joint", "block_scaled", "product"],
                    help="kernel over (A),(Z),(X) for h and (W),(X) for q; used for training and scoring")
+    p.add_argument("--x_set", choices=sorted(X_SETS), default=DEFAULT_X_SET,
+                   help="covariate set: all67 (main analysis) or selected (screened covariates)")
     args = p.parse_args()
 
     if args.write_pool:
@@ -55,7 +57,7 @@ def main() -> None:
     if args.out_dir is None or args.base_seed is None:
         p.error("--out_dir and --base_seed are required")
 
-    frame = build_rhc_frame()
+    frame = build_rhc_frame(x_set=args.x_set)
     strict = [args.outer_base_seed, args.outer_repetition, args.outer_fold]
     if any(v is not None for v in strict):
         if any(v is None for v in strict):

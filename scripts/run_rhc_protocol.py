@@ -13,6 +13,10 @@ configurations chosen in stage 0, then the DML median combination.
     python scripts/run_rhc_protocol.py --selected_dir results/rhc_tuning_v2 \
         --out_dir results/rhc_drop_alb --base_seed 20261127 --repetitions 0-19 --exclude_rows 4197
 
+    # sensitivity: the screened covariate set (20 covariates)
+    python scripts/run_rhc_protocol.py --selected_dir results/rhc_tuning_v2 \
+        --out_dir results/rhc_x_selected --base_seed 20261127 --repetitions 0-19 --x_set selected
+
     # only (re)write the combined table
     python scripts/run_rhc_protocol.py --out_dir results/rhc_main --combine_only
 
@@ -28,7 +32,7 @@ import pandas as pd
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.data.ate.rhc_protocol_data import build_rhc_frame  # noqa: E402
+from src.data.ate.rhc_protocol_data import DEFAULT_X_SET, X_SETS, build_rhc_frame  # noqa: E402
 from src.experiments import rhc_protocol as P  # noqa: E402
 
 
@@ -56,6 +60,8 @@ def main() -> None:
     p.add_argument("--combine_only", action="store_true")
     p.add_argument("--x_weights", choices=list(P.X_WEIGHT_RULES), default=None,
                    help="per-covariate scale of the X block of the kernel, estimated on each training fold")
+    p.add_argument("--x_set", choices=sorted(X_SETS), default=DEFAULT_X_SET,
+                   help="covariate set: all67 (main analysis) or selected (screened covariates)")
     p.add_argument("--exclude_rows", default="",
                    help="comma-separated 0-based row numbers of the raw file to drop before the analysis")
     args = p.parse_args()
@@ -63,7 +69,7 @@ def main() -> None:
     if not args.combine_only:
         if args.base_seed is None:
             p.error("--base_seed is required")
-        frame = build_rhc_frame()
+        frame = build_rhc_frame(x_set=args.x_set)
         exclude = [int(s) for s in args.exclude_rows.split(",") if s.strip()]
         if exclude:
             missing = [r for r in exclude if r not in frame.index]
@@ -75,6 +81,7 @@ def main() -> None:
             frame, args.out_dir, args.base_seed, parse_repetitions(args.repetitions),
             [m.strip() for m in args.methods.split(",") if m.strip()], selected_dir=args.selected_dir,
             fold_selected_dirs=args.fold_selected_dirs, n_splits=args.n_splits, x_weights=args.x_weights,
+            x_set=args.x_set,
         )
     combined = P.combine_results(pd.read_csv(args.out_dir / "results.csv"))
     combined.to_csv(args.out_dir / "combined.csv", index=False)
