@@ -76,6 +76,45 @@ def load_stage0_configs(selected_dir: Path) -> Dict[str, Dict[str, Dict[str, Any
     return out
 
 
+X_WEIGHT_RULES = ("ridge", "ridge_norm")
+
+
+def ridge_x_kernel_scale(ds: RHCFrameDataset, train_idx, ridge_alpha: float = 1.0,
+                         floor_ratio: float = 0.1, normalize: bool = False) -> List[float]:
+    """
+    Per-covariate scale of the X block, estimated on the training rows of one
+    outer fold. Importance w_j = (b_Yj^2 + b_Aj^2)^(1/2) from ridge regressions
+    of Y and A on the standardized covariates (fixed penalty), floored at
+    floor_ratio * max_j w_j so that no covariate leaves the kernel. The scale
+    of column j is max(w_j, floor) / s_j, normalized so that the expected
+    squared distance in the X block, sum_j scale_j^2 s_j^2, equals the
+    unweighted one, sum_j s_j^2; the block bandwidth is then fitted on the
+    unweighted X as before. With normalize=True each coefficient vector is
+    divided by its Euclidean norm before the two are combined, so that Y (in
+    days) and A (binary) enter on the same scale.
+    """
+    from sklearn.linear_model import Ridge
+
+    idx = np.asarray(list(train_idx))
+    x = ds.X.detach().cpu().numpy()[idx].astype(float)
+    y = ds.Y.detach().cpu().numpy()[idx].reshape(-1).astype(float)
+    a = ds.A.detach().cpu().numpy()[idx].reshape(-1).astype(float)
+    mu, s = x.mean(0), x.std(0, ddof=1)
+    if np.any(s <= 0):
+        raise ValueError("ridge_x_kernel_scale: a covariate is constant in the training rows.")
+    xs = (x - mu) / s
+    b_y = Ridge(alpha=ridge_alpha).fit(xs, y).coef_
+    b_a = Ridge(alpha=ridge_alpha).fit(xs, a).coef_
+    if normalize:
+        b_y = b_y / np.linalg.norm(b_y)
+        b_a = b_a / np.linalg.norm(b_a)
+    w = np.sqrt(b_y ** 2 + b_a ** 2)
+    m = np.maximum(w, floor_ratio * w.max())
+    scale = m / s
+    scale *= np.sqrt(np.sum(s ** 2) / np.sum(scale ** 2 * s ** 2))
+    return scale.tolist()
+
+
 def rhc_param_overrides(method: str, n: int) -> Dict[str, Any]:
     """S1 overrides (diagonal weight, clipping) with the H clip level set for RHC."""
     overrides = nmmr_method_param_overrides(method, n)
@@ -120,9 +159,11 @@ def _fold_datasets(frame: pd.DataFrame, splits, device) -> List[RHCFrameDataset]
 
 def fit_nmmr_method(method: str, fold_datasets: List[RHCFrameDataset], splits, split_seed: int,
                     rep_init_seed: int, fold_configs: List[Dict[str, Dict[str, Dict[str, Any]]]],
-                    n: int) -> Dict[str, Any]:
+                    n: int, x_weights: Optional[str] = None) -> Dict[str, Any]:
     """
     Out-of-fold H and Q predictions of one NMMR method, fold by fold.
+    ``x_weights="ridge"`` adds a per-covariate scale of the X block to the
+    kernel of both bridges (``ridge_x_kernel_scale`` on the fold's training rows).
     ``fold_configs[k]`` is the configuration set used on outer fold k (the
     same set on every fold in the main analysis; fold-specific sets in the
     strict nested sensitivity analysis).
@@ -146,6 +187,12 @@ def fit_nmmr_method(method: str, fold_datasets: List[RHCFrameDataset], splits, s
         source = fold_configs[k - 1][CONFIG_SOURCE[method]]
         q_params = {**source["Q"], **overrides}
         h_params = {**source["H"], **overrides}
+        if x_weights is not None:
+            if x_weights not in X_WEIGHT_RULES:
+                raise ValueError(f"Unknown x_weights {x_weights!r}; expected one of {X_WEIGHT_RULES}.")
+            scale = ridge_x_kernel_scale(ds, train_idx, normalize=(x_weights == "ridge_norm"))
+            q_params["x_kernel_scale"] = scale
+            h_params["x_kernel_scale"] = scale
         # One-fold plans: pass a fold-specific loader seed and init seed so that
         # folds do not share them (the helper numbers every one-fold call as fold 1).
         common = dict(dataset=ds, n_splits=len(splits), data_configs={}, random_seed=split_seed + k - 1,
@@ -245,7 +292,8 @@ def run_rhc_protocol(frame: pd.DataFrame, out_dir: Path, base_seed: int, repetit
                      configs: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
                      fold_selected_dirs: Optional[Sequence[Path]] = None,
                      n_splits: int = DEFAULT_N_SPLITS, parametric_q_form: str = "arm_specific",
-                     device: Any = None, log: Callable[[str], None] = print) -> pd.DataFrame:
+                     device: Any = None, log: Callable[[str], None] = print,
+                     x_weights: Optional[str] = None) -> pd.DataFrame:
     """
     Run the given repetitions and methods; results go to ``results.csv``,
     out-of-fold predictions to ``predictions/rep{r:03d}/{method}.npz`` and fold
@@ -277,6 +325,8 @@ def run_rhc_protocol(frame: pd.DataFrame, out_dir: Path, base_seed: int, repetit
         "fold_configs": fold_configs, "config_source": CONFIG_SOURCE, "h_clip_rhc": H_CLIP_RHC,
         "q_clip_level": output_clip_levels(n)[0], "parametric_q_form": parametric_q_form,
     }
+    if x_weights is not None:  # recorded only when used, so earlier run configs still match
+        run_config["x_weights"] = x_weights
     config_path = out_dir / "run_config.json"
     if config_path.exists():
         previous = json.loads(config_path.read_text())
@@ -309,7 +359,7 @@ def run_rhc_protocol(frame: pd.DataFrame, out_dir: Path, base_seed: int, repetit
                     preds = fit_parametric(fold_ds, plan.splits, n, parametric_q_form)
                 else:
                     preds = fit_nmmr_method(method, fold_ds, plan.splits, seeds.split_seed, seeds.init_seed,
-                                            fold_configs, n)
+                                            fold_configs, n, x_weights=x_weights)
                 row.update(effect_row(frame, preds, por_only=(method == "parametric_proximal")))
                 pred_dir = out_dir / "predictions" / f"rep{int(rep):03d}"
                 pred_dir.mkdir(parents=True, exist_ok=True)

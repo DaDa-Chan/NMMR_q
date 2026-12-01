@@ -19,7 +19,7 @@ from src.models.NMMRq.nmmr_q_loss import NMMR_Q_Loss
 from src.models.NMMRq.nmmr_q_model import NMMR_Q_common, NMMR_Q_DualModel
 from src.models.kernel_utils import (
     fit_sigma, G_kernel, calculate_kernel_matrix_batched,
-    resolve_kernel_form, fit_block_kernel, block_kernel_matrix,
+    resolve_kernel_form, fit_block_kernel, block_kernel_matrix, resolve_x_kernel_scale,
 )
 
 # Kernel blocks of q: (W), (X); no block is matched exactly.
@@ -114,6 +114,7 @@ class NMMR_Q_Trainer:
         # (W, X)); other forms keep their own block bandwidths here.
         self.kernel_form = resolve_kernel_form(train_params)
         self._block_sigmas = None
+        self._x_scale = resolve_x_kernel_scale(train_params, self.kernel_form, self.device)
 
         check_loss_name_matches_u_statistic(train_params)
         # Optional diagonal-weight rule; validated here,
@@ -148,6 +149,9 @@ class NMMR_Q_Trainer:
             self.causal_train_losses = []
             self.causal_val_losses = []
 
+    def _scale_x(self, x):
+        return x if self._x_scale is None else x * self._x_scale.to(x.device)
+
     def _compute_kernel_matrix(self, w, x):
         """
         Compute the full-batch kernel matrix.
@@ -166,7 +170,7 @@ class NMMR_Q_Trainer:
                 "on the training subset before computing any kernel matrix."
             )
         if self.kernel_form != "joint":
-            return block_kernel_matrix([w, x], self.kernel_form, self._block_sigmas,
+            return block_kernel_matrix([w, self._scale_x(x)], self.kernel_form, self._block_sigmas,
                                        self.kernel_bandwidth_multiplier, _Q_EXACT_BLOCKS)
         k_matrix = calculate_kernel_matrix_batched(
             dataset=wx_group,
@@ -189,7 +193,7 @@ class NMMR_Q_Trainer:
                 "on the training subset before computing any scoring kernel."
             )
         if self.kernel_form != "joint":
-            return block_kernel_matrix([w, x], self.kernel_form, self._block_sigmas, 1.0, _Q_EXACT_BLOCKS)
+            return block_kernel_matrix([w, self._scale_x(x)], self.kernel_form, self._block_sigmas, 1.0, _Q_EXACT_BLOCKS)
         wx_group = torch.cat([w, x], dim=1)
         return calculate_kernel_matrix_batched(
             dataset=wx_group, batch_indices=(0, w.shape[0]), kernel=G_kernel,

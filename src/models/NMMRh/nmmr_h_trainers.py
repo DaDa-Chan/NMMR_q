@@ -17,7 +17,7 @@ from src.models.NMMRh.nmmr_h_loss import NMMR_H_Loss
 from src.models.NMMRh.nmmr_h_model import MLP_for_NMMR
 from src.models.kernel_utils import (
     fit_sigma, G_kernel, calculate_kernel_matrix_batched,
-    resolve_kernel_form, fit_block_kernel, block_kernel_matrix,
+    resolve_kernel_form, fit_block_kernel, block_kernel_matrix, resolve_x_kernel_scale,
 )
 
 # Kernel blocks of h: (A), (Z), (X); A is matched exactly under kernel_form='product'.
@@ -104,6 +104,7 @@ class NMMR_H_Trainer:
         # (A, Z, X)); other forms keep their own block bandwidths here.
         self.kernel_form = resolve_kernel_form(train_params)
         self._block_sigmas = None
+        self._x_scale = resolve_x_kernel_scale(train_params, self.kernel_form, self.device)
         # PyTorch 2.2 exposes GradScaler under torch.cuda.amp; the
         # torch.amp.GradScaler entry point was added in a later release.
         self.scaler = GradScaler() if self.use_amp else None
@@ -138,6 +139,9 @@ class NMMR_H_Trainer:
             self.causal_train_losses = []
             self.causal_val_losses = []
 
+    def _scale_x(self, x):
+        return x if self._x_scale is None else x * self._x_scale.to(x.device)
+
     def _compute_kernel_matrix(self, batch_A, batch_Z, batch_X):
         """
         NMMR (h)'s kernel is defined on the instrument space V = (A, Z, X).
@@ -155,7 +159,7 @@ class NMMR_H_Trainer:
                 "on the training subset before computing any kernel matrix."
             )
         if self.kernel_form != "joint":
-            return block_kernel_matrix([batch_A, batch_Z, batch_X], self.kernel_form, self._block_sigmas,
+            return block_kernel_matrix([batch_A, batch_Z, self._scale_x(batch_X)], self.kernel_form, self._block_sigmas,
                                        self.kernel_bandwidth_multiplier, _H_EXACT_BLOCKS)
         k_matrix = calculate_kernel_matrix_batched(
             dataset=kernel_inputs, batch_indices=(0, N), kernel=G_kernel,
@@ -175,7 +179,7 @@ class NMMR_H_Trainer:
                 "on the training subset before computing any scoring kernel."
             )
         if self.kernel_form != "joint":
-            return block_kernel_matrix([batch_A, batch_Z, batch_X], self.kernel_form, self._block_sigmas,
+            return block_kernel_matrix([batch_A, batch_Z, self._scale_x(batch_X)], self.kernel_form, self._block_sigmas,
                                        1.0, _H_EXACT_BLOCKS)
         kernel_inputs = torch.cat((batch_A, batch_Z, batch_X), dim=1)
         return calculate_kernel_matrix_batched(

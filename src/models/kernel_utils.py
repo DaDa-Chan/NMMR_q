@@ -106,6 +106,24 @@ def resolve_kernel_form(train_params) -> str:
     return form
 
 
+def resolve_x_kernel_scale(train_params, form: str, device):
+    """
+    Optional per-covariate scale of the X block, train_params["x_kernel_scale"]
+    (one positive value per column of X). The kernel then uses X * scale while
+    the block bandwidth is still fitted on the unscaled X. Only for the
+    "product" form. None (the default) leaves the kernel unchanged.
+    """
+    scale = train_params.get("x_kernel_scale")
+    if scale is None:
+        return None
+    if form != "product":
+        raise ValueError("x_kernel_scale requires kernel_form='product'.")
+    t = torch.as_tensor(scale, dtype=torch.float32, device=device).reshape(1, -1)
+    if not bool(torch.all(torch.isfinite(t))) or bool(torch.any(t <= 0)):
+        raise ValueError("x_kernel_scale must be finite and positive.")
+    return t
+
+
 def _scaled_concat(blocks):
     return torch.cat([b / math.sqrt(b.shape[1]) for b in blocks], dim=1)
 

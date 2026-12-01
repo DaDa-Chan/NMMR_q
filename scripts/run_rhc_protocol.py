@@ -54,6 +54,8 @@ def main() -> None:
     p.add_argument("--methods", default=",".join(P.ALL_METHODS))
     p.add_argument("--n_splits", type=int, default=P.DEFAULT_N_SPLITS)
     p.add_argument("--combine_only", action="store_true")
+    p.add_argument("--x_weights", choices=list(P.X_WEIGHT_RULES), default=None,
+                   help="per-covariate scale of the X block of the kernel, estimated on each training fold")
     p.add_argument("--exclude_rows", default="",
                    help="comma-separated 0-based row numbers of the raw file to drop before the analysis")
     args = p.parse_args()
@@ -72,7 +74,7 @@ def main() -> None:
         P.run_rhc_protocol(
             frame, args.out_dir, args.base_seed, parse_repetitions(args.repetitions),
             [m.strip() for m in args.methods.split(",") if m.strip()], selected_dir=args.selected_dir,
-            fold_selected_dirs=args.fold_selected_dirs, n_splits=args.n_splits,
+            fold_selected_dirs=args.fold_selected_dirs, n_splits=args.n_splits, x_weights=args.x_weights,
         )
     combined = P.combine_results(pd.read_csv(args.out_dir / "results.csv"))
     combined.to_csv(args.out_dir / "combined.csv", index=False)
