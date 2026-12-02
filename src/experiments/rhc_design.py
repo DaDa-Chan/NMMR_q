@@ -45,6 +45,7 @@ SHARED = {
     "early_stopping_min_delta": 0.0,
     "checkpoint_criterion": "u_statistic",
     "record_training_trace": True,
+    "full_train_loss": False,  # skip the [d, n, n] kernel on the whole training set each epoch (memory, time)
     "log_metrics": False,
 }
 LOSS = {"V": {"loss_name": "V_statistic", "use_u_statistic": False},

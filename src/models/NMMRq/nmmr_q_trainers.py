@@ -138,6 +138,12 @@ class NMMR_Q_Trainer:
         self.log_metrics = to_bool(train_params.get('log_metrics', False))
         # Optional gradient-norm clipping (None: off, training unchanged).
         self.grad_clip_norm = read_grad_clip_norm(train_params)
+        # Whether to evaluate the loss on the whole gradient-training set every
+        # epoch (for the non-finite check and logging). Its kernel matrix is
+        # built as a [d, n, n] tensor (several GB at n = 3670 with 67 covariates).
+        # When False, the non-finite check uses the mini-batch losses instead;
+        # training and checkpoint selection are unchanged.
+        self.full_train_loss = to_bool(train_params.get('full_train_loss', True)) or self.log_metrics
 
         if (self.use_early_stopping or self.use_scheduler) and not self.use_validation:
             raise ValueError(
@@ -311,6 +317,7 @@ class NMMR_Q_Trainer:
             last_epoch = epoch
             model0.train()
             model1.train()
+            batch_nonfinite = torch.zeros((), dtype=torch.bool, device=self.device)
 
             for batch_data in train_loader:
                 batch_A = batch_data['A'].to(self.device)
@@ -345,6 +352,8 @@ class NMMR_Q_Trainer:
                             nn.utils.clip_grad_norm_(model0.parameters(), self.grad_clip_norm)
                         optimizer0.step()
                     n_steps0 += 1
+                    if not self.full_train_loss:
+                        batch_nonfinite |= ~torch.isfinite(loss0.detach()).all()
 
                 mask1 = (batch_A > 0.5).squeeze()
                 if mask1.sum() > 1:
@@ -370,6 +379,8 @@ class NMMR_Q_Trainer:
                             nn.utils.clip_grad_norm_(model1.parameters(), self.grad_clip_norm)
                         optimizer1.step()
                     n_steps1 += 1
+                    if not self.full_train_loss:
+                        batch_nonfinite |= ~torch.isfinite(loss1.detach()).all()
 
             if not self.use_validation:
                 continue
@@ -380,11 +391,14 @@ class NMMR_Q_Trainer:
             with torch.no_grad():
                 train_A = _select_rows(train_dataset.A, train_indices).to(self.device)
                 train_Z = _select_rows(train_dataset.Z, train_indices).to(self.device)
-                k_train = self._compute_kernel_matrix(train_W_all, train_X_all)
-                total_train_loss = self._q_loss_on_split(
-                    model0, model1, train_A, train_W_all, train_Z, train_X_all, k_train
-                )
-                if not math.isfinite(total_train_loss.item()):
+                if self.full_train_loss:
+                    k_train = self._compute_kernel_matrix(train_W_all, train_X_all)
+                    total_train_loss = self._q_loss_on_split(
+                        model0, model1, train_A, train_W_all, train_Z, train_X_all, k_train
+                    )
+                    if not math.isfinite(total_train_loss.item()):
+                        n_nonfinite_train += 1
+                elif bool(batch_nonfinite.item()):
                     n_nonfinite_train += 1
 
                 val_A = _select_rows(val_dataset.A, val_indices).to(self.device)

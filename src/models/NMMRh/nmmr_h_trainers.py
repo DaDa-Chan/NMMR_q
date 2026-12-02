@@ -131,6 +131,12 @@ class NMMR_H_Trainer:
         # Optional gradient-norm clipping (None: off, training unchanged).
         self.grad_clip_norm = read_grad_clip_norm(train_params)
         self.log_metrics = to_bool(train_params.get('log_metrics', False))
+        # Whether to evaluate the loss on the whole gradient-training set every
+        # epoch (for the non-finite check and logging). Its kernel matrix is
+        # built as a [d, n, n] tensor (several GB at n = 3670 with 67 covariates).
+        # When False, the non-finite check uses the mini-batch losses instead;
+        # training and checkpoint selection are unchanged.
+        self.full_train_loss = to_bool(train_params.get('full_train_loss', True)) or self.log_metrics
 
         if (self.use_early_stopping or self.use_scheduler) and not self.use_validation:
             raise ValueError(
@@ -273,6 +279,7 @@ class NMMR_H_Trainer:
         for epoch in tqdm(range(self.n_epochs), desc='Epochs', disable=not verbose):
             last_epoch = epoch
             model.train()
+            batch_nonfinite = torch.zeros((), dtype=torch.bool, device=self.device)
             for batch_data in train_loader:
                 batch_A = batch_data['A'].to(self.device)
                 batch_W = batch_data['W'].to(self.device)
@@ -299,6 +306,8 @@ class NMMR_H_Trainer:
                         nn.utils.clip_grad_norm_(model.parameters(), self.grad_clip_norm)
                     optimizer.step()
                 n_steps += 1
+                if not self.full_train_loss:
+                    batch_nonfinite |= ~torch.isfinite(loss.detach()).all()
 
             if not self.use_validation:
                 continue
@@ -306,11 +315,14 @@ class NMMR_H_Trainer:
             # --- Validation (independent of whether we log it) ---
             model.eval()
             with torch.no_grad():
-                t_in = torch.cat((train_A_all, train_W_all, train_X_all), dim=1)
-                t_pred = model(t_in)
-                t_k = self._compute_kernel_matrix(train_A_all, train_Z_all, train_X_all)
-                train_loss = self.h_loss(t_pred, train_Y_all, t_k)
-                if not math.isfinite(train_loss.item()):
+                if self.full_train_loss:
+                    t_in = torch.cat((train_A_all, train_W_all, train_X_all), dim=1)
+                    t_pred = model(t_in)
+                    t_k = self._compute_kernel_matrix(train_A_all, train_Z_all, train_X_all)
+                    train_loss = self.h_loss(t_pred, train_Y_all, t_k)
+                    if not math.isfinite(train_loss.item()):
+                        n_nonfinite_train += 1
+                elif bool(batch_nonfinite.item()):
                     n_nonfinite_train += 1
 
                 v_A = _select_rows(val_dataset.A, val_indices).to(self.device)
