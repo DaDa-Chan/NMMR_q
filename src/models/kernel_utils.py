@@ -109,9 +109,10 @@ def resolve_kernel_form(train_params) -> str:
 def resolve_x_kernel_scale(train_params, form: str, device):
     """
     Optional per-covariate scale of the X block, train_params["x_kernel_scale"]
-    (one positive value per column of X). The kernel then uses X * scale while
-    the block bandwidth is still fitted on the unscaled X. Only for the
-    "product" form. None (the default) leaves the kernel unchanged.
+    (one non-negative value per column of X, at least one positive; 0 drops a
+    column). The kernel then uses X * scale while the block bandwidth is still
+    fitted on the unscaled X. Only for the "product" form. None (the default)
+    leaves the kernel unchanged.
     """
     scale = train_params.get("x_kernel_scale")
     if scale is None:
@@ -119,8 +120,8 @@ def resolve_x_kernel_scale(train_params, form: str, device):
     if form != "product":
         raise ValueError("x_kernel_scale requires kernel_form='product'.")
     t = torch.as_tensor(scale, dtype=torch.float32, device=device).reshape(1, -1)
-    if not bool(torch.all(torch.isfinite(t))) or bool(torch.any(t <= 0)):
-        raise ValueError("x_kernel_scale must be finite and positive.")
+    if not bool(torch.all(torch.isfinite(t))) or bool(torch.any(t < 0)) or not bool(torch.any(t > 0)):
+        raise ValueError("x_kernel_scale must be finite, non-negative and not all zero.")
     return t
 
 

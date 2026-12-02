@@ -24,7 +24,7 @@ from src.models.kernel_utils import (
 _H_EXACT_BLOCKS = (True, False, False)
 from src.models.experiment_common import (
     to_bool, check_loss_name_matches_u_statistic, check_diag_weight_config, resolve_diag_tau,
-    resolve_checkpoint_criterion, TrainResult,
+    resolve_checkpoint_criterion, TrainResult, read_grad_clip_norm,
 )
 from src.utils import get_device
 
@@ -128,6 +128,8 @@ class NMMR_H_Trainer:
         # When False, keep the last-epoch weights instead of the best validation
         # checkpoint (used to check training to the full epoch budget).
         self.restore_best_checkpoint = to_bool(train_params.get('restore_best_checkpoint', True))
+        # Optional gradient-norm clipping (None: off, training unchanged).
+        self.grad_clip_norm = read_grad_clip_norm(train_params)
         self.log_metrics = to_bool(train_params.get('log_metrics', False))
 
         if (self.use_early_stopping or self.use_scheduler) and not self.use_validation:
@@ -262,6 +264,8 @@ class NMMR_H_Trainer:
         n_nonfinite_train = 0
         n_nonfinite_val = 0
         n_lr_reductions = 0
+        n_steps = 0
+        val_curve = []
         stop_reason = "max_epochs"
         stopped_early = False
         last_epoch = -1
@@ -284,11 +288,17 @@ class NMMR_H_Trainer:
                     loss = self.h_loss(model_output=pred_y, target=batch_Y, kernel_matrix=k_matrix)
                 if self.scaler:
                     self.scaler.scale(loss).backward()
+                    if self.grad_clip_norm is not None:
+                        self.scaler.unscale_(optimizer)
+                        nn.utils.clip_grad_norm_(model.parameters(), self.grad_clip_norm)
                     self.scaler.step(optimizer)
                     self.scaler.update()
                 else:
                     loss.backward()
+                    if self.grad_clip_norm is not None:
+                        nn.utils.clip_grad_norm_(model.parameters(), self.grad_clip_norm)
                     optimizer.step()
+                n_steps += 1
 
             if not self.use_validation:
                 continue
@@ -314,6 +324,7 @@ class NMMR_H_Trainer:
                 val_loss = self.h_val_loss(v_pred, v_Y, v_k)
 
             val_score = val_loss.item()
+            val_curve.append(val_score)
             val_is_finite = math.isfinite(val_score)
             if not val_is_finite:
                 n_nonfinite_val += 1
@@ -379,6 +390,8 @@ class NMMR_H_Trainer:
             n_nonfinite_val=n_nonfinite_val,
             kernel_bandwidth=self._frozen_sigma,
             seed=self.random_seed,
+            n_steps=n_steps,
+            val_curve=val_curve,
         )
         return model, result
 

@@ -92,6 +92,11 @@ def ridge_x_kernel_scale(ds: RHCFrameDataset, train_idx, ridge_alpha: float = 1.
     unweighted X as before. With normalize=True each coefficient vector is
     divided by its Euclidean norm before the two are combined, so that Y (in
     days) and A (binary) enter on the same scale.
+
+    A covariate that is constant in the training rows (a rare dummy whose few
+    cases all fall in the evaluation fold) carries no information on this fold
+    and gets scale 0, i.e. it leaves the X block; the other columns are
+    computed exactly as when no column is constant.
     """
     from sklearn.linear_model import Ridge
 
@@ -100,8 +105,11 @@ def ridge_x_kernel_scale(ds: RHCFrameDataset, train_idx, ridge_alpha: float = 1.
     y = ds.Y.detach().cpu().numpy()[idx].reshape(-1).astype(float)
     a = ds.A.detach().cpu().numpy()[idx].reshape(-1).astype(float)
     mu, s = x.mean(0), x.std(0, ddof=1)
-    if np.any(s <= 0):
-        raise ValueError("ridge_x_kernel_scale: a covariate is constant in the training rows.")
+    keep = s > 0
+    if not keep.any():
+        raise ValueError("ridge_x_kernel_scale: every covariate is constant in the training rows.")
+    if not keep.all():  # leave the arrays untouched otherwise, so results match the earlier runs bit for bit
+        mu, s, x = mu[keep], s[keep], x[:, keep]
     xs = (x - mu) / s
     b_y = Ridge(alpha=ridge_alpha).fit(xs, y).coef_
     b_a = Ridge(alpha=ridge_alpha).fit(xs, a).coef_
@@ -112,7 +120,9 @@ def ridge_x_kernel_scale(ds: RHCFrameDataset, train_idx, ridge_alpha: float = 1.
     m = np.maximum(w, floor_ratio * w.max())
     scale = m / s
     scale *= np.sqrt(np.sum(s ** 2) / np.sum(scale ** 2 * s ** 2))
-    return scale.tolist()
+    out = np.zeros(keep.size)
+    out[keep] = scale
+    return out.tolist()
 
 
 def rhc_param_overrides(method: str, n: int) -> Dict[str, Any]:
@@ -391,7 +401,13 @@ def run_rhc_protocol(frame: pd.DataFrame, out_dir: Path, base_seed: int, repetit
                 pred_dir = out_dir / "predictions" / f"rep{int(rep):03d}"
                 pred_dir.mkdir(parents=True, exist_ok=True)
                 np.savez(pred_dir / f"{method}.npz", **{k: preds[k] for k in ("q_observed", "h_observed", "h0", "h1")})
-                pd.DataFrame(preds["fold_diagnostics"]).assign(repetition=int(rep), method=method).to_csv(
+                fold_diag = [dict(d) for d in preds["fold_diagnostics"]]
+                # validation curves (only with record_training_trace) go to their own file
+                curves = {f"{d['bridge']}_f{d['fold']}": np.asarray(d.pop("val_curve"), float)
+                          for d in fold_diag if "val_curve" in d}
+                if curves:
+                    np.savez(pred_dir / f"{method}_curves.npz", **curves)
+                pd.DataFrame(fold_diag).assign(repetition=int(rep), method=method).to_csv(
                     pred_dir / f"{method}_folds.csv", index=False)
             except Exception as exc:  # recorded, never silently dropped
                 row["failure_reason"] = f"{type(exc).__name__}: {exc}"

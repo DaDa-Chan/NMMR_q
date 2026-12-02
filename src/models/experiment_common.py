@@ -183,6 +183,39 @@ class TrainResult:
     n_nonfinite_val: int = 0
     kernel_bandwidth: Optional[float] = None
     seed: Optional[int] = None
+    # Optimizer steps actually taken (H: one network; Q: one count per arm).
+    n_steps: int = 0
+    n_steps_arm0: Optional[int] = None
+    n_steps_arm1: Optional[int] = None
+    # Validation score of every epoch (the checkpoint criterion), in order.
+    val_curve: Optional[List[float]] = None
+
+
+def read_grad_clip_norm(train_params: Dict[str, Any]) -> Optional[float]:
+    """Optional gradient-norm clipping threshold; None (default) leaves training unchanged."""
+    value = train_params.get('grad_clip_norm')
+    if value is None:
+        return None
+    value = float(value)
+    if not value > 0:
+        raise ValueError(f"grad_clip_norm must be positive, got {value}.")
+    return value
+
+
+def training_trace(train_result: "TrainResult", train_params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Extra per-fold diagnostics, only when train_params['record_training_trace']
+    is true (so existing outputs keep their columns): optimizer steps and the
+    validation curve (as a list; callers that write CSVs should store it apart).
+    """
+    if not to_bool(train_params.get('record_training_trace', False)):
+        return {}
+    out: Dict[str, Any] = {"n_steps": train_result.n_steps, "last_epoch": train_result.last_epoch,
+                           "val_curve": list(train_result.val_curve or [])}
+    if train_result.n_steps_arm0 is not None:
+        out["n_steps_arm0"] = train_result.n_steps_arm0
+        out["n_steps_arm1"] = train_result.n_steps_arm1
+    return out
 
 
 def _locate_split_file(

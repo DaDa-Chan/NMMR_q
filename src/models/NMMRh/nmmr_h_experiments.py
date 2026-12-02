@@ -32,6 +32,7 @@ from src.models.experiment_common import (
     finite_valued_trials,
     summarize_trial_failure_reasons,
     NoFiniteRound1TrialError,
+    training_trace,
 )
 from src.utils import get_device, empty_device_cache, set_random_seed, make_seed_bundle
 
@@ -482,6 +483,7 @@ def _run_cross_fitting(data_name:str,
             # inferred from stop_reason, which stays only as a diagnostic.
             "best_state_restored": fold_train_result.best_state_restored,
             "train_seconds": fold_train_result.train_seconds,
+            **training_trace(fold_train_result, train_params),
         })
 
         empty_device_cache(trainer.device)

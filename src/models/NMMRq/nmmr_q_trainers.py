@@ -26,7 +26,7 @@ from src.models.kernel_utils import (
 _Q_EXACT_BLOCKS = (False, False)
 from src.models.experiment_common import (
     to_bool, check_loss_name_matches_u_statistic, check_diag_weight_config, resolve_diag_tau,
-    resolve_checkpoint_criterion, TrainResult,
+    resolve_checkpoint_criterion, TrainResult, read_grad_clip_norm,
 )
 from src.utils import get_device
 
@@ -136,6 +136,8 @@ class NMMR_Q_Trainer:
         self.use_early_stopping = to_bool(train_params.get('use_early_stopping', True))
         self.use_scheduler = to_bool(train_params.get('use_scheduler', True))
         self.log_metrics = to_bool(train_params.get('log_metrics', False))
+        # Optional gradient-norm clipping (None: off, training unchanged).
+        self.grad_clip_norm = read_grad_clip_norm(train_params)
 
         if (self.use_early_stopping or self.use_scheduler) and not self.use_validation:
             raise ValueError(
@@ -299,6 +301,8 @@ class NMMR_Q_Trainer:
         n_nonfinite_train = 0
         n_nonfinite_val = 0
         n_lr_reductions = 0
+        n_steps0 = n_steps1 = 0
+        val_curve = []
         stop_reason = "max_epochs"
         stopped_early = False
         last_epoch = -1
@@ -330,11 +334,17 @@ class NMMR_Q_Trainer:
                         )
                     if self.scaler:
                         self.scaler.scale(loss0).backward()
+                        if self.grad_clip_norm is not None:
+                            self.scaler.unscale_(optimizer0)
+                            nn.utils.clip_grad_norm_(model0.parameters(), self.grad_clip_norm)
                         self.scaler.step(optimizer0)
                         self.scaler.update()
                     else:
                         loss0.backward()
+                        if self.grad_clip_norm is not None:
+                            nn.utils.clip_grad_norm_(model0.parameters(), self.grad_clip_norm)
                         optimizer0.step()
+                    n_steps0 += 1
 
                 mask1 = (batch_A > 0.5).squeeze()
                 if mask1.sum() > 1:
@@ -349,11 +359,17 @@ class NMMR_Q_Trainer:
                         )
                     if self.scaler:
                         self.scaler.scale(loss1).backward()
+                        if self.grad_clip_norm is not None:
+                            self.scaler.unscale_(optimizer1)
+                            nn.utils.clip_grad_norm_(model1.parameters(), self.grad_clip_norm)
                         self.scaler.step(optimizer1)
                         self.scaler.update()
                     else:
                         loss1.backward()
+                        if self.grad_clip_norm is not None:
+                            nn.utils.clip_grad_norm_(model1.parameters(), self.grad_clip_norm)
                         optimizer1.step()
+                    n_steps1 += 1
 
             if not self.use_validation:
                 continue
@@ -381,6 +397,7 @@ class NMMR_Q_Trainer:
                 )
 
             val_score = causal_loss_val_full.item()
+            val_curve.append(val_score)
             val_is_finite = math.isfinite(val_score)
             if not val_is_finite:
                 n_nonfinite_val += 1
@@ -443,6 +460,10 @@ class NMMR_Q_Trainer:
             n_nonfinite_train=n_nonfinite_train,
             n_nonfinite_val=n_nonfinite_val,
             kernel_bandwidth=self._frozen_sigma,
+            n_steps=n_steps0 + n_steps1,
+            n_steps_arm0=n_steps0,
+            n_steps_arm1=n_steps1,
+            val_curve=val_curve,
             seed=self.random_seed,
         )
         return NMMR_Q_DualModel(model0, model1), result
