@@ -12,55 +12,43 @@ the NMMR-V and NMMR-RW bridges, and scores
   - the parametric proximal outcome bridge,
 with the same V- and U-statistic risks. Writes results/rhc_reference_risk.csv.
 """
-import json
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
-from sklearn.linear_model import Ridge
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import src.data.ate.rhc_protocol_data as rd  # noqa: E402
-from src.experiments import rhc_protocol as P  # noqa: E402
-from src.experiments.rhc_protocol import _fold_datasets, repetition_seeds  # noqa: E402
-from src.models.experiment_common import _stratified_index_split  # noqa: E402
-from src.models.kernel_utils import block_kernel_matrix, fit_block_kernel  # noqa: E402
+from src.experiments import rhc_diagnostics as D  # noqa: E402
+from src.experiments.rhc_protocol import repetition_seeds  # noqa: E402
 from src.models.NMMRh.nmmr_h_loss import NMMR_H_Loss  # noqa: E402
 
 RUN = ROOT / "results/rhc_main_mps"
-EXACT = (True, False, False)  # kernel blocks of h: A (exact), Z, X
-cfg = json.loads((RUN / "run_config.json").read_text())
+_, cfg = D.load_run(RUN)
 frame = rd.build_rhc_frame().reset_index(drop=True)
-n = len(frame)
 y_all = frame["Y"].to_numpy(float)
 a_all = frame["A"].to_numpy(float)
 stored = pd.concat(pd.read_csv(p) for p in RUN.glob("predictions/rep*/*_folds.csv"))
 stored = stored[stored.bridge == "H"] if "bridge" in stored else stored
 loss_v, loss_u = NMMR_H_Loss(use_u_statistic=False), NMMR_H_Loss(diag_tau=0.0)
 t = lambda v: torch.as_tensor(np.asarray(v, float)).reshape(-1, 1).float()
-raw = rd.RHCFrameDataset(frame)
 cols = list(rd.W_COLUMNS) + list(rd.X_COLUMNS)
+METHODS = ["nmmr_v", "nmmr_c", "nmmr_u", "nmmr_u_clip", "parametric_proximal"]
 
 rows = []
 for rep in range(20):
-    seeds = repetition_seeds(cfg["base_seed"], rep)
-    plan = P.build_fold_plan(raw, cfg["n_splits"], seeds.split_seed)
-    files = {m: RUN / "predictions" / f"rep{rep:03d}" / f"{m}.npz"
-             for m in ["nmmr_v", "nmmr_c", "nmmr_u", "nmmr_u_clip", "parametric_proximal"]}
-    preds = {m: np.load(f)["h_observed"] for m, f in files.items() if f.exists()}  # one parametric fit failed
-    for k, ((tr, ev), ds) in enumerate(zip(plan.splits, _fold_datasets(frame, plan.splits, "cpu")), start=1):
-        tr, ev = np.asarray(tr), np.asarray(ev)
-        # gradient-training subset of this fold (loader seed = split_seed + k, as in fit_nmmr_method)
-        sub, _ = _stratified_index_split(ds, list(tr), val_fraction=0.2, seed=seeds.split_seed + k)
-        sub = np.asarray(sub)
-        sig = fit_block_kernel([ds.A[sub], ds.Z[sub], ds.X[sub]], "product", EXACT)
-        K = block_kernel_matrix([ds.A[ev], ds.Z[ev], ds.X[ev]], "product", sig, 1.0, EXACT)
+    split_seed = repetition_seeds(cfg["base_seed"], rep).split_seed
+    plan = D.fold_plan(frame, cfg, rep)
+    # one parametric fit failed, so load only the files that exist
+    preds = {m: D.load_predictions(RUN, rep, m)["h_observed"] for m in METHODS
+             if (RUN / "predictions" / f"rep{rep:03d}" / f"{m}.npz").exists()}
+    for k, tr, ev, ds in D.iter_folds(frame, plan):
+        K = D.reference_kernel(ds, tr, ev, split_seed, k)
         y = t(y_all[ev])
-        d = ds.data[cols].to_numpy(float)
-        reg = Ridge(alpha=1e-3).fit(np.column_stack([a_all[tr], d[tr]]), y_all[tr])
+        reg, d = D.fit_regression(ds, cols, a_all, y_all, tr)
         cands = {
             "constant": np.full(len(ev), y_all[tr].mean()),
             "arm_mean": np.where(a_all[ev] == 1, y_all[tr][a_all[tr] == 1].mean(), y_all[tr][a_all[tr] == 0].mean()),
@@ -79,10 +67,10 @@ for rep in range(20):
             assert np.isclose(mine["U"], s.moment_risk_u, rtol=1e-3, atol=1e-6), (rep, k, m, mine["U"], s.moment_risk_u)
     print("rep", rep, "done", flush=True)
 
-D = pd.DataFrame(rows)
-D.to_csv(ROOT / "results/rhc_reference_risk.csv", index=False)
-D["wV"], D["wU"] = D.V * D.n_eval, D.U * D.n_eval
-g = D.groupby(["bridge", "rep"])[["wV", "wU", "n_eval"]].sum()
+R = pd.DataFrame(rows)
+R.to_csv(ROOT / "results/rhc_reference_risk.csv", index=False)
+R["wV"], R["wU"] = R.V * R.n_eval, R.U * R.n_eval
+g = R.groupby(["bridge", "rep"])[["wV", "wU", "n_eval"]].sum()
 g["V"], g["U"] = g.wV / g.n_eval, g.wU / g.n_eval
 summary = g.groupby("bridge")[["V", "U"]].agg(["median", "min", "max"])
 pd.set_option("display.width", 200)
