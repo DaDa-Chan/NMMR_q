@@ -125,6 +125,9 @@ class NMMR_H_Trainer:
         self.use_validation = to_bool(train_params.get('use_validation', True))
         self.use_early_stopping = to_bool(train_params.get('use_early_stopping', True))
         self.use_scheduler = to_bool(train_params.get('use_scheduler', True))
+        # When False, keep the last-epoch weights instead of the best validation
+        # checkpoint (used to check training to the full epoch budget).
+        self.restore_best_checkpoint = to_bool(train_params.get('restore_best_checkpoint', True))
         self.log_metrics = to_bool(train_params.get('log_metrics', False))
 
         if (self.use_early_stopping or self.use_scheduler) and not self.use_validation:
@@ -345,7 +348,11 @@ class NMMR_H_Trainer:
         best_epoch = 0
         best_val_score = None
 
-        if self.use_validation:
+        if self.use_validation and not self.restore_best_checkpoint:
+            if early_stopping.best_loss is not None:
+                best_epoch = early_stopping.best_epoch
+                best_val_score = early_stopping.best_loss
+        elif self.use_validation:
             if early_stopping.best_loss is not None:
                 # Unconditionally restore the best checkpoint, whether we exited via
                 # early stopping or simply ran out of epochs.

@@ -62,6 +62,12 @@ def main() -> None:
                    help="per-covariate scale of the X block of the kernel, estimated on each training fold")
     p.add_argument("--x_set", choices=sorted(X_SETS), default=DEFAULT_X_SET,
                    help="covariate set: all67 (main analysis) or selected (screened covariates)")
+    p.add_argument("--h_l2_penalty", type=float, default=None,
+                   help="replace the selected weight decay of the outcome bridge (all methods)")
+    p.add_argument("--q_l2_penalty", type=float, default=None,
+                   help="replace the selected weight decay of the treatment bridge (all methods)")
+    p.add_argument("--h_full_training", action="store_true",
+                   help="outcome bridge: no early stopping, keep the last-epoch weights (full epoch budget)")
     p.add_argument("--exclude_rows", default="",
                    help="comma-separated 0-based row numbers of the raw file to drop before the analysis")
     args = p.parse_args()
@@ -82,6 +88,9 @@ def main() -> None:
             [m.strip() for m in args.methods.split(",") if m.strip()], selected_dir=args.selected_dir,
             fold_selected_dirs=args.fold_selected_dirs, n_splits=args.n_splits, x_weights=args.x_weights,
             x_set=args.x_set,
+            l2_override={b: v for b, v in (("H", args.h_l2_penalty), ("Q", args.q_l2_penalty)) if v is not None},
+            train_override=({"H": {"use_early_stopping": False, "restore_best_checkpoint": False}}
+                            if args.h_full_training else None),
         )
     combined = P.combine_results(pd.read_csv(args.out_dir / "results.csv"))
     combined.to_csv(args.out_dir / "combined.csv", index=False)

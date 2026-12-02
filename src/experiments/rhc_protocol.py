@@ -293,9 +293,15 @@ def run_rhc_protocol(frame: pd.DataFrame, out_dir: Path, base_seed: int, repetit
                      fold_selected_dirs: Optional[Sequence[Path]] = None,
                      n_splits: int = DEFAULT_N_SPLITS, parametric_q_form: str = "arm_specific",
                      device: Any = None, log: Callable[[str], None] = print,
-                     x_weights: Optional[str] = None, x_set: Optional[str] = None) -> pd.DataFrame:
+                     x_weights: Optional[str] = None, x_set: Optional[str] = None,
+                     l2_override: Optional[Dict[str, float]] = None,
+                     train_override: Optional[Dict[str, Dict[str, Any]]] = None) -> pd.DataFrame:
     """
     ``x_set`` only labels the run config (the covariates are those of ``frame``).
+    ``l2_override`` maps a bridge ("H" or "Q") to a weight-decay value that
+    replaces the selected one in every configuration set of that bridge.
+    ``train_override`` maps a bridge to extra training parameters merged into
+    every configuration set of that bridge (e.g. turning off early stopping).
     Run the given repetitions and methods; results go to ``results.csv``,
     out-of-fold predictions to ``predictions/rep{r:03d}/{method}.npz`` and fold
     diagnostics to ``predictions/rep{r:03d}/{method}_folds.csv``. Returns the results table.
@@ -315,6 +321,20 @@ def run_rhc_protocol(frame: pd.DataFrame, out_dir: Path, base_seed: int, repetit
                     raise ValueError("NMMR methods need stage 0's selected configurations (selected_dir).")
                 configs = load_stage0_configs(selected_dir)
             fold_configs = [configs] * n_splits
+        if l2_override:
+            bad = set(l2_override) - {"H", "Q"}
+            if bad:
+                raise ValueError(f"l2_override keys must be 'H' or 'Q'; got {sorted(bad)}.")
+            fold_configs = [{src: {b: ({**cfg, "l2_penalty": float(l2_override[b])} if b in l2_override else cfg)
+                                   for b, cfg in bridges.items()}
+                             for src, bridges in fc.items()} for fc in fold_configs]
+        if train_override:
+            bad = set(train_override) - {"H", "Q"}
+            if bad:
+                raise ValueError(f"train_override keys must be 'H' or 'Q'; got {sorted(bad)}.")
+            fold_configs = [{src: {b: ({**cfg, **train_override[b]} if b in train_override else cfg)
+                                   for b, cfg in bridges.items()}
+                             for src, bridges in fc.items()} for fc in fold_configs]
     device = device if device is not None else get_device()
     frame = frame.reset_index(drop=True)
     n = len(frame)
@@ -330,6 +350,10 @@ def run_rhc_protocol(frame: pd.DataFrame, out_dir: Path, base_seed: int, repetit
         run_config["x_weights"] = x_weights
     if x_set is not None and x_set != "all67":
         run_config["x_set"] = x_set
+    if l2_override:  # recorded only when used
+        run_config["l2_override"] = {k: float(v) for k, v in sorted(l2_override.items())}
+    if train_override:  # recorded only when used
+        run_config["train_override"] = {k: dict(v) for k, v in sorted(train_override.items())}
     config_path = out_dir / "run_config.json"
     if config_path.exists():
         previous = json.loads(config_path.read_text())
