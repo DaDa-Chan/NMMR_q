@@ -77,9 +77,13 @@ def cmd_select_lr(a):
         return
     pd.set_option("display.width", 200)
     print(t.to_string(index=False))
+    rerun = t[t.needs_rerun & ~t.passes]
+    if len(rerun):
+        print("\nruns with a fold at the cap, to rerun with the doubled budget if needed:")
+        print(rerun[["batch_size", "method", "lr", "bridge"]].to_string(index=False))
     # check of the jitter threshold (plan, section 4): should fall as the learning rate falls
-    print(f"\nlargest jitter ratio over folds (threshold {Dz.JITTER_RATIO}):")
-    print(t.pivot_table(index=["bridge", "batch_size", "method"], columns="lr", values="max_jitter").round(3).to_string())
+    print(f"\nlargest jitter ratio over folds (threshold {Dz.JITTER_RATIO}, reference after {Dz.REF_UPDATES} updates):")
+    print(t[t.budget == Dz.UPDATE_BUDGET].pivot_table(index=["bridge", "batch_size", "method"], columns="lr", values="max_jitter").round(3).to_string())
     s = Dz.selected_lr_table(t)
     print("\nselected:\n" + s.to_string(index=False))
     t.to_csv(Path(a.root) / "lr_checks.csv", index=False)
@@ -91,22 +95,25 @@ def cmd_select_lr(a):
 
 
 def _selected_lr(root: Path, batch: int, method: str):
+    """(lr_h, lr_q, budget_h, budget_q) chosen by select-lr."""
     s = pd.read_csv(Path(root) / "lr_selected.csv")
     row = s[(s.batch_size == batch) & (s.method == method)]
-    if row.empty or row[["lr_h", "lr_q"]].isna().any(axis=None):
+    cols = ["lr_h", "lr_q", "budget_h", "budget_q"]
+    if row.empty or row[cols].isna().any(axis=None):
         raise SystemExit(f"no selected learning rate for b={batch}, {method}; run select-lr first")
-    return float(row.lr_h.iloc[0]), float(row.lr_q.iloc[0])
+    r = row.iloc[0]
+    return float(r.lr_h), float(r.lr_q), int(r.budget_h), int(r.budget_q)
 
 
 def cmd_run_cell(a):
     if a.lr_h is not None and a.lr_q is not None:
-        lr_h, lr_q = a.lr_h, a.lr_q
+        lr_h, lr_q, budget_h, budget_q = a.lr_h, a.lr_q, a.budget_h, a.budget_q
     else:
-        lr_h, lr_q = _selected_lr(a.root, a.batch, a.method)
+        lr_h, lr_q, budget_h, budget_q = _selected_lr(a.root, a.batch, a.method)
     base = Dz.cell_run_dir(a.root, a.stage, a.batch, a.c, a.method, a.tag)
     for r in _reps(a.reps):  # one directory per repetition, so parallel jobs never share files
         out = base / f"rep{r:03d}"
-        sel = Dz.write_configs(out / "selected", a.batch, a.c, lr_h, lr_q, a.grad_clip)
+        sel = Dz.write_configs(out / "selected", a.batch, a.c, lr_h, lr_q, a.grad_clip, budget_h, budget_q)
         _run(out, sel, a.method, Dz.ESTIMATION_SEED, [r])
 
 
@@ -151,6 +158,7 @@ def main():
     s.add_argument("--batch", type=int, required=True); s.add_argument("--c", type=float, default=1.0)
     s.add_argument("--method", choices=Dz.METHODS, required=True); s.add_argument("--reps", default="0-4")
     s.add_argument("--lr_h", type=float); s.add_argument("--lr_q", type=float)
+    s.add_argument("--budget_h", type=int, default=Dz.UPDATE_BUDGET); s.add_argument("--budget_q", type=int, default=Dz.UPDATE_BUDGET)
     s.add_argument("--tag", default=""); s.add_argument("--grad_clip", type=float, default=None)
     s.set_defaults(fn=cmd_run_cell)
 
