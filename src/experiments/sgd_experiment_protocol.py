@@ -131,7 +131,8 @@ _VARIANT_EXPANDED_METHODS: Tuple[str, ...] = ("ls", "ls_qf", "2sls")
 # Stable integer tags so a (scenario, method, bridge) combination always
 # derives an independent seed, regardless of call order; scenario and
 # repetition are already part of the RepetitionSeeds it is derived from.
-_SCENARIO_ORDINALS: Dict[str, int] = {"S1": 1, "S2": 2, "S3": 3, "S4": 4}
+_SCENARIO_ORDINALS: Dict[str, int] = {"S1": 1, "S2": 2, "S3": 3, "S4": 4,
+                                     "NL1": 11, "NL2": 12, "NL3": 13, "NL4": 14, "NL5": 15, "NL6": 16}
 _METHOD_TAGS: Dict[str, int] = {"nmmr_u": 101, "nmmr_v": 102, "nmmr_c": 103, "nmmr_u_clip": 104, "nmmr_v_clip": 105,
                                "nmmr_c_noclip": 103}
 _BRIDGE_TAGS: Dict[str, int] = {"H": 1, "Q": 0}
