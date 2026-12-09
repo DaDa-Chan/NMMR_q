@@ -11,7 +11,8 @@ directories; all logic lives in src/experiments/v2_analysis.py.
 
 Writes e2_bias_table.csv, e2_slopes.csv, e4_coverage.csv, e1_mechanism.csv,
 e3_bias_table.csv, e3_slopes.csv, decisions.json and decisions.md into
---out_dir. --e2_dirs and --e3 are both optional, but at least one is needed.
+--out_dir. --e2_dirs and --e3 are both optional, but at least one is needed. --max_rep N
+restricts every table to repetitions 1..N.
 """
 import argparse
 import sys
@@ -34,6 +35,8 @@ def main() -> None:
     parser.add_argument("--n_boot", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=20261201)
     parser.add_argument("--skip_e1", action="store_true", help="skip the prediction-based E1 table")
+    parser.add_argument("--max_rep", type=int, default=None,
+                        help="use only repetitions 1..max_rep (e.g. while some runs are still going)")
     args = parser.parse_args()
 
     e3 = {}
@@ -47,7 +50,8 @@ def main() -> None:
 
     spec = get_scenario(args.scenario)
     out = run_analysis([Path(d) for d in args.e2_dirs], e3, Path(args.out_dir), true_ate=spec.true_ate,
-                       scenario_spec=spec, n_boot=args.n_boot, seed=args.seed, with_e1=not args.skip_e1)
+                       scenario_spec=spec, n_boot=args.n_boot, seed=args.seed, with_e1=not args.skip_e1,
+                       max_rep=args.max_rep)
     for d in out["decisions"]:
         print(f"{d['item']}: {d['result']}")
     print(f"tables written to {out['out_dir']}")

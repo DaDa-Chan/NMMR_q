@@ -37,7 +37,7 @@ data is the main comparison, because the approximation error of any method may
 also correlate with d.
 """
 from pathlib import Path
-from typing import Dict, Iterable, List, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -207,11 +207,15 @@ def paired_differences(rows: pd.DataFrame, method_a: str = "nmmr_v", method_b: s
 
 
 def run_mechanism_analysis(results_dirs: Sequence[Path], spec, out_dir: Path,
-                           methods: Iterable[str] = MECHANISM_METHODS) -> Dict[str, Path]:
-    """Load result directories, compute the three tables and write them as CSV."""
+                           methods: Iterable[str] = MECHANISM_METHODS,
+                           max_rep: Optional[int] = None) -> Dict[str, Path]:
+    """Load result directories, compute the three tables and write them as CSV.
+
+    max_rep is passed to v2_analysis.load_results: only repetitions 1..max_rep are used.
+    """
     from src.experiments.v2_analysis import load_results
 
-    effect, _, _ = load_results([Path(d) for d in results_dirs])
+    effect, _, _ = load_results([Path(d) for d in results_dirs], max_rep=max_rep)
     effect = effect[effect.scenario == spec.scenario_id]
     rows = mechanism_table(effect, spec, methods)
     out_dir = Path(out_dir)

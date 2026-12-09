@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -55,9 +56,16 @@ def _read_dir(results_dir: Path) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFra
     return effect, bridge, reps
 
 
-def load_results(results_dirs: Sequence[Path]) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def load_results(results_dirs: Sequence[Path], max_rep: Optional[int] = None,
+                 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Concatenate effect/bridge/repetition tables of several result directories.
+
+    With max_rep, keep only repetitions 1..max_rep (repetitions are numbered
+    from 1 and run in that order), so that runs still in progress or run with
+    different numbers of repetitions are compared on the same repetitions. A
+    warning lists the (scenario, n, method, variant) cells that have fewer than
+    max_rep repetitions after the cut.
 
     Raises ValueError if the same (scenario, n, repetition, method, variant)
     appears in two directories, or if the same (scenario, n, repetition) was
@@ -66,7 +74,12 @@ def load_results(results_dirs: Sequence[Path]) -> Tuple[pd.DataFrame, pd.DataFra
     """
     if not results_dirs:
         raise ValueError("load_results: no result directories given.")
+    if max_rep is not None and int(max_rep) < 1:
+        raise ValueError(f"load_results: max_rep must be at least 1, got {max_rep}.")
     parts = [_read_dir(Path(d)) for d in results_dirs]
+    if max_rep is not None:
+        parts = [tuple(df[df["repetition"] <= int(max_rep)].reset_index(drop=True) if not df.empty else df
+                       for df in part) for part in parts]
     effect = pd.concat([p[0] for p in parts], ignore_index=True)
     bridge = pd.concat([p[1] for p in parts if not p[1].empty], ignore_index=True) if any(not p[1].empty for p in parts) else pd.DataFrame()
     reps = pd.concat([p[2] for p in parts], ignore_index=True)
@@ -83,6 +96,13 @@ def load_results(results_dirs: Sequence[Path]) -> Tuple[pd.DataFrame, pd.DataFra
             "load_results: the same (scenario, n, repetition) has different data in different "
             f"directories (different base_seed?): {list(bad.index[:10])}"
         )
+    if max_rep is not None:
+        counts = effect.groupby(["scenario", "n", "method", "variant"])["repetition"].nunique()
+        short = counts[counts < int(max_rep)]
+        if len(short):
+            cells = [f"{k}: {v}" for k, v in short.head(10).items()]
+            warnings.warn(f"load_results: {len(short)} cell(s) have fewer than max_rep={int(max_rep)} "
+                          f"repetitions, e.g. {cells}", stacklevel=2)
     return effect, bridge, reps
 
 
@@ -497,14 +517,18 @@ def e1_mechanism_table(effect: pd.DataFrame, scenario_spec, methods: Iterable[st
 def run_analysis(
     e2_dirs: Sequence[Path], e3_dirs: Mapping[int, Path], out_dir: Path, true_ate: float,
     scenario_spec=None, n_boot: int = 2000, seed: int = 20261201, with_e1: bool = True,
+    max_rep: Optional[int] = None,
 ) -> Dict[str, object]:
-    """Run every table and decision, write them into out_dir, return the decisions."""
+    """Run every table and decision, write them into out_dir, return the decisions.
+
+    max_rep is passed to load_results: only repetitions 1..max_rep are used.
+    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     decisions: List[Decision] = []
 
     if e2_dirs:
-        effect, _, _ = load_results(e2_dirs)
+        effect, _, _ = load_results(e2_dirs, max_rep=max_rep)
         bias_tab = cell_bias_table(effect, true_ate)
         cov = coverage_table(effect, true_ate)
         slopes = slope_table(effect, true_ate, "n", n_boot=n_boot, seed=seed)
@@ -521,7 +545,7 @@ def run_analysis(
     if e3_dirs:
         frames = []
         for b, d in sorted(e3_dirs.items()):
-            eff, _, _ = load_results([Path(d)])
+            eff, _, _ = load_results([Path(d)], max_rep=max_rep)
             eff["batch_size"] = int(b)
             eff["tau"] = 1.0 / (int(b) - 1)
             frames.append(eff)
@@ -540,6 +564,8 @@ def run_analysis(
     payload = [dict(item=d.item, result=d.result, detail=d.detail, rule=d.rule) for d in decisions]
     (out_dir / "decisions.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=float))
     lines = ["# 确认性分析判定", ""]
+    if max_rep is not None:
+        lines += [f"只用第 1 到第 {int(max_rep)} 次重复。", ""]
     for d in decisions:
         lines.append(f"- **{d.item}**：{d.result}")
         for k, v in d.detail.items():
