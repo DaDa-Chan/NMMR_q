@@ -45,9 +45,7 @@ NMMR_q/
 │   ├── report.tex                #   English report
 │   ├── report_cn.tex             #   Chinese report
 │   └── references.bib            #   Bibliography
-├── figures/                      # Early-stage analysis plots
 ├── double_rob.py                 # Doubly robust estimation entry point
-├── main.py                       # Project main entry
 └── requirements.txt              # Python dependencies
 ```
 

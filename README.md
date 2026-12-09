@@ -47,9 +47,7 @@ NMMR_q/
 │   ├── report.tex                #   英文报告
 │   ├── report_cn.tex             #   中文报告
 │   └── references.bib            #   参考文献
-├── figures/                      # 早期分析图表
 ├── double_rob.py                 # 双稳健估计实验入口
-├── main.py                       # 项目主入口
 └── requirements.txt              # Python 依赖
 ```
 
