@@ -14,10 +14,16 @@ bridge over fresh draws of the scenario.
       --dirs results/v2_E2_n500_1000 results/v2_E2_n2000_CV results/v2_E2_n5000_CV \
              results/v2_E2_n10000 results/v2_E2_n2000_U results/v2_E2_n5000_U \
       --out_dir results/v2_analysis/arm_bias
+
+--max_rep N keeps only repetitions 1..N (repetitions are numbered from 1 and run
+in that order), so that runs still in progress, or methods run with different
+numbers of repetitions, are compared on the same repetitions; a warning lists
+the (n, method) cells with fewer than N.
 """
 import argparse
 import re
 import sys
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -57,12 +63,16 @@ def arm_errors(y, a, q, h_obs, h1, h0, mu1, mu0):
     return row
 
 
-def collect(dirs, scenario_id, methods, mu1, mu0) -> pd.DataFrame:
+def collect(dirs, scenario_id, methods, mu1, mu0, max_rep=None) -> pd.DataFrame:
+    if max_rep is not None and int(max_rep) < 1:
+        raise ValueError(f"max_rep must be at least 1, got {max_rep}.")
     rows = []
     for d in dirs:
         for f in sorted(d.glob(f"predictions/{scenario_id}/n*/rep*/*.npz")):
             n, rep, method = _PRED_RE.search(f.as_posix()).groups()
             if method not in methods:
+                continue
+            if max_rep is not None and int(rep) > int(max_rep):
                 continue
             inp = np.load(d / "common" / "prediction_inputs" / f"{scenario_id}_n{n}_rep{rep}.npz")
             p = np.load(f)
@@ -73,6 +83,12 @@ def collect(dirs, scenario_id, methods, mu1, mu0) -> pd.DataFrame:
     dup = df.duplicated(["n", "repetition", "method"])
     if dup.any():
         raise ValueError(f"{int(dup.sum())} (n, repetition, method) cells appear in more than one directory.")
+    if max_rep is not None:
+        counts = df.groupby(["n", "method"])["repetition"].nunique()
+        short = counts[counts < int(max_rep)]
+        if len(short):
+            warnings.warn(f"{len(short)} (n, method) cell(s) have fewer than max_rep={int(max_rep)} repetitions: "
+                          f"{[f'{k}: {v}' for k, v in short.head(10).items()]}", stacklevel=2)
     return df
 
 
@@ -105,6 +121,7 @@ def main() -> None:
     parser.add_argument("--n_mc", type=int, default=1_000_000, help="draws per Monte Carlo chunk")
     parser.add_argument("--n_chunks", type=int, default=4)
     parser.add_argument("--mc_seed", type=int, default=987650)
+    parser.add_argument("--max_rep", type=int, default=None, help="use only repetitions 1..max_rep")
     args = parser.parse_args()
 
     spec = get_scenario(args.scenario)
@@ -113,14 +130,15 @@ def main() -> None:
     print(f"truth: E[Y(1)]={mu1:.4f} (MC se {se1:.4f})  E[Y(0)]={mu0:.4f} (MC se {se0:.4f})  "
           f"difference={mu1 - mu0:.4f}  registered ATE={spec.true_ate}")
 
-    df = collect([Path(d) for d in args.dirs], args.scenario, set(methods), mu1, mu0)
+    df = collect([Path(d) for d in args.dirs], args.scenario, set(methods), mu1, mu0, max_rep=args.max_rep)
     summary = summarise(df, methods)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     df.to_csv(out / "arm_errors_by_repetition.csv", index=False)
     summary.to_csv(out / "arm_bias_summary.csv", index=False)
     pd.DataFrame([{"scenario": args.scenario, "mu1": mu1, "mu0": mu0, "mc_se1": se1, "mc_se0": se0,
-                   "n_mc": args.n_mc, "n_chunks": args.n_chunks, "mc_seed": args.mc_seed}]).to_csv(
+                   "n_mc": args.n_mc, "n_chunks": args.n_chunks, "mc_seed": args.mc_seed,
+                   "max_rep": args.max_rep}]).to_csv(
         out / "arm_truth.csv", index=False)
     with pd.option_context("display.width", 250, "display.max_columns", 30):
         print(summary[["estimator", "n", "method", "R", "bias1", "bias0", "bias_ate", "mcse1", "mcse0", "corr"]]
