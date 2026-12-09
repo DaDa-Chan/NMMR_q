@@ -1,0 +1,33 @@
+{
+  "_note": "demand_u_d3 with n_epochs x4 (12000) and n_sample=5000 only; convergence sub-experiment, plan section 14.3. demand_u with network_depth=3, the NMMR-V architecture.",
+  "n_repeat": 20,
+  "data": {
+    "name": "demand",
+    "n_sample": [
+      5000
+    ]
+  },
+  "model": {
+    "name": "nmmr",
+    "n_epochs": 12000,
+    "batch_size": 1000,
+    "log_metrics": "False",
+    "learning_rate": 0.003,
+    "l2_penalty": 3e-06,
+    "loss_name": "U_statistic",
+    "network_depth": 3,
+    "network_width": 80,
+    "snapshot_fracs": [
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.7,
+      0.8,
+      0.9,
+      1.0
+    ]
+  }
+}

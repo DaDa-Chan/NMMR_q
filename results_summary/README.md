@@ -30,6 +30,18 @@ Right heart catheterization application, code version `e602179`.
   - `run_config.json`: configurations per fold and settings.
 - `sensitivity/`: the same protocol on repetitions 0 to 4 with one setting changed: `c0.5`, `c1` (bandwidth multiplier of the NMMR-V outcome bridge, shared by NMMR-RW) and `b256`, `b1024` (batch size of all four configurations).
 
+## `kompa_external/`
+
+Demand benchmark of Kompa et al. (2022), run with their released code at commit `f5ecac7` plus `external/kompa_nmmr/diag_corrected.patch` (see `external/kompa_nmmr/README.md`). Written by `scripts/summarize_kompa_external.py` from the runs of `scripts/run_kompa_external.py`. Arms: `v`, `u` (released configurations), `vc` (V with diagonal weight `1/(n-1)`), `u_d3` (U at the depth of V), `naive_awy` (naive network, reference curve only); `_long` and `_long8` are 4 and 8 times the released number of epochs at n = 5000.
+
+- `runs.csv`: one row per run, with the c-MSE recomputed from the saved predictions.
+- `cmse.csv`: quartiles and mean of the c-MSE per arm and sample size.
+- `reproduction.csv`: medians of `v` and `u` against the published interquartile ranges.
+- `paired.csv`, `shrinkage_paired.csv`: paired differences between arms on the same seeds (c-MSE and closeness to the naive curve), with Wilcoxon signed-rank tests.
+- `shrinkage.csv`: distance of each estimated curve to the naive curve, relative to the true curve's distance.
+- `noise.csv`: reruns of `v` on the same seeds (bit-identical).
+- `training_check.csv`, `trajectory.csv`: training-loss and c-MSE changes over the last part of training.
+
 ## Reproducing the paper's tables and figures
 
 `paper/figures/make_paper_figures.py` builds the figures and tables of the simulation and application sections from the full results. The numeric tables of bias, RMSE, coverage, slopes and the RHC estimates can be recomputed from the files here. The bridge diagnostics (the E1 table, the residual checks on the RHC data) need the stored predictions, which are not included.

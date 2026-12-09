@@ -1,0 +1,198 @@
+diff --git a/src/models/NMMR/NMMR_experiments.py b/src/models/NMMR/NMMR_experiments.py
+index f7b8834..2ac4d82 100644
+--- a/src/models/NMMR/NMMR_experiments.py
++++ b/src/models/NMMR/NMMR_experiments.py
+@@ -1,3 +1,4 @@
++import copy
+ import os.path as op
+ from pathlib import Path
+ from typing import Dict, Any
+@@ -63,6 +64,28 @@ def NMMR_experiment(data_config: Dict[str, Any], model_config: Dict[str, Any],
+     pred = E_wx_hawx.detach().numpy()
+     np.savetxt(one_mdl_dump_dir.joinpath(f"{random_seed}.pred.txt"), pred)
+ 
++    # [diag-corrected patch] save the training diagnostics (per-epoch mean batch loss, and the test-grid
++    # prediction at each weight snapshot). Runs after the reported prediction, so it changes nothing above.
++    if data_name in ("demand", "dsprite") and hasattr(trainer, "epoch_losses"):
++        snap_epochs, snap_preds = [], []
++        if trainer.snapshots:
++            snap_model = copy.deepcopy(model)
++            for snap_epoch, state in trainer.snapshots:
++                snap_model.load_state_dict(state)
++                if data_name == "dsprite":
++                    snap_pred = trainer.predict(snap_model, test_data_t, val_data_t,
++                                                batch_size=model_config.get('val_batch_size', None))
++                else:
++                    snap_pred = trainer.predict(snap_model, test_data_t, val_data_t)
++                snap_epochs.append(snap_epoch)
++                snap_preds.append(snap_pred.detach().numpy())
++        np.savez(one_mdl_dump_dir.joinpath(f"{random_seed}.diagnostics.npz"),
++                 epoch_losses=np.asarray(trainer.epoch_losses),
++                 snapshot_epochs=np.asarray(snap_epochs, dtype=int),
++                 snapshot_preds=np.asarray(snap_preds),
++                 pred=pred,
++                 structural=getattr(test_data, "structural", np.array([])))
++
+     if hasattr(test_data, 'structural'):
+         # test_data.structural is equivalent to EY_doA
+         np.testing.assert_array_equal(pred.shape, test_data.structural.shape)
+diff --git a/src/models/NMMR/NMMR_loss.py b/src/models/NMMR/NMMR_loss.py
+index 3b9c109..848790e 100644
+--- a/src/models/NMMR/NMMR_loss.py
++++ b/src/models/NMMR/NMMR_loss.py
+@@ -1,7 +1,7 @@
+ from src.models.NMMR.kernel_utils import calculate_kernel_matrix_batched
+ 
+ 
+-def NMMR_loss(model_output, target, kernel_matrix, loss_name: str):  # batch_indices=None):
++def NMMR_loss(model_output, target, kernel_matrix, loss_name: str, n_train=None):  # batch_indices=None):
+     residual = target - model_output
+     n = residual.shape[0]
+     K = kernel_matrix
+@@ -13,13 +13,39 @@ def NMMR_loss(model_output, target, kernel_matrix, loss_name: str):  # batch_ind
+     elif loss_name == "V_statistic":
+         # calculate V statistic (see Serfling 1980)
+         loss = (residual.T @ K @ residual) / (n ** 2)
++    elif loss_name == "diag_corrected":
++        # [diag-corrected patch] off-diagonal U part plus diagonal weight tau = 1/(n_train - 1):
++        #     r^T K_off r / (b (b-1)) + tau * sum_i r_i^2 K_ii / b,  b = rows in this batch.
++        # Its expectation over a uniform batch drawn without replacement equals the full-sample
++        # V statistic times n_train / (n_train - 1), whatever b is.
++        if n_train is None or n_train < 2:
++            raise ValueError("loss_name='diag_corrected' needs n_train >= 2 (the training-set size).")
++        loss = diag_corrected_loss(residual, K, 1.0 / (n_train - 1))
+     else:
+-        raise ValueError(f"{loss_name} is not valid. Must be 'U_statistic' or 'V_statistic'.")
++        raise ValueError(f"{loss_name} is not valid. Must be 'U_statistic', 'V_statistic' or 'diag_corrected'.")
+ 
+     return loss[0, 0]
+ 
+ 
++def diag_corrected_loss(residual, kernel_matrix, diag_tau):
++    # [diag-corrected patch] Same formula as NMMR_q's src/models/kernel_utils.py::diag_weighted_loss.
++    # The input kernel matrix is not modified.
++    b = kernel_matrix.shape[0]
++    k_diag = kernel_matrix.diagonal()
++    k_off = kernel_matrix.clone()
++    k_off.fill_diagonal_(0)
++    if b > 1:
++        off_term = (residual.T @ k_off @ residual) / (b * (b - 1))
++    else:
++        off_term = residual.new_zeros((1, 1))
++    diag_term = (residual.squeeze(-1) ** 2 * k_diag).sum() / b
++    return off_term + diag_tau * diag_term
++
++
+ def NMMR_loss_batched(model_output, target, kernel_inputs, kernel, batch_size: int, loss_name: str):
++    if loss_name not in ("U_statistic", "V_statistic"):
++        # [diag-corrected patch] only used for log_metrics on dSprites; the external runs turn log_metrics off.
++        raise ValueError(f"NMMR_loss_batched supports only U_statistic / V_statistic, got {loss_name!r}.")
+     residual = target - model_output
+     n = residual.shape[0]
+ 
+diff --git a/src/models/NMMR/NMMR_trainers.py b/src/models/NMMR/NMMR_trainers.py
+index 07c92a7..414efb1 100644
+--- a/src/models/NMMR/NMMR_trainers.py
++++ b/src/models/NMMR/NMMR_trainers.py
+@@ -1,3 +1,4 @@
++import copy
+ import os.path as op
+ from typing import Optional, Dict, Any
+ from pathlib import Path
+@@ -131,6 +132,13 @@ class NMMR_Trainer_DemandExperiment(object):
+         self.train_params = train_params
+         self.n_sample = self.data_config['n_sample']
+         self.n_epochs = train_params['n_epochs']
++        # [diag-corrected patch] cheap training diagnostics: per-epoch mean of the batch losses already
++        # computed for the update, and CPU copies of the weights at the given fractions of n_epochs.
++        # Snapshots are off unless the config sets snapshot_fracs. Neither touches any RNG or the update.
++        self.epoch_losses = []
++        self.snapshots = []
++        fracs = train_params.get('snapshot_fracs') or []
++        self.snapshot_epochs = sorted({max(1, int(round(f * self.n_epochs))) for f in fracs})
+         self.batch_size = train_params['batch_size']
+         self.gpu_flg = torch.cuda.is_available()
+         self.log_metrics = train_params['log_metrics'] == "True"
+@@ -165,6 +173,7 @@ class NMMR_Trainer_DemandExperiment(object):
+         # train model
+         for epoch in tqdm(range(self.n_epochs)):
+             permutation = torch.randperm(self.n_sample)
++            epoch_loss_sum, n_batches = 0.0, 0
+ 
+             for i in range(0, self.n_sample, self.batch_size):
+                 indices = permutation[i:i + self.batch_size]
+@@ -177,9 +186,18 @@ class NMMR_Trainer_DemandExperiment(object):
+                 kernel_inputs_train = torch.cat((train_t.treatment[indices], train_t.treatment_proxy[indices]), dim=1)
+                 kernel_matrix_train = self.compute_kernel(kernel_inputs_train)
+ 
+-                causal_loss_train = NMMR_loss(pred_y, batch_y, kernel_matrix_train, self.loss_name)
++                causal_loss_train = NMMR_loss(pred_y, batch_y, kernel_matrix_train, self.loss_name,
++                                              n_train=self.n_sample)
+                 causal_loss_train.backward()
+                 optimizer.step()
++                epoch_loss_sum = epoch_loss_sum + causal_loss_train.detach()
++                n_batches += 1
++
++            # [diag-corrected patch] per-epoch diagnostics
++            self.epoch_losses.append(float(epoch_loss_sum) / n_batches)
++            if (epoch + 1) in self.snapshot_epochs:
++                self.snapshots.append((epoch + 1, {k: v.detach().cpu().clone()
++                                                   for k, v in model.state_dict().items()}))
+ 
+             # at the end of each epoch, log metrics
+             if self.log_metrics:
+@@ -200,8 +218,10 @@ class NMMR_Trainer_DemandExperiment(object):
+                     self.writer.add_scalar('obs_MSE/val', mse_val, epoch)
+ 
+                     # calculate and log the causal loss (train & validation)
+-                    causal_loss_train = NMMR_loss(preds_train, train_t.outcome, kernel_matrix_train, self.loss_name)
+-                    causal_loss_val = NMMR_loss(preds_val, val_t.outcome, kernel_matrix_val, self.loss_name)
++                    causal_loss_train = NMMR_loss(preds_train, train_t.outcome, kernel_matrix_train, self.loss_name,
++                                                n_train=self.n_sample)
++                    causal_loss_val = NMMR_loss(preds_val, val_t.outcome, kernel_matrix_val, self.loss_name,
++                                                n_train=self.n_sample)
+                     self.writer.add_scalar(f'{self.loss_name}/train', causal_loss_train, epoch)
+                     self.writer.add_scalar(f'{self.loss_name}/val', causal_loss_val, epoch)
+                     self.causal_train_losses.append(causal_loss_train)
+@@ -235,6 +255,13 @@ class NMMR_Trainer_dSpriteExperiment(object):
+         self.train_params = train_params
+         self.n_sample = self.data_config['n_sample']
+         self.n_epochs = train_params['n_epochs']
++        # [diag-corrected patch] cheap training diagnostics: per-epoch mean of the batch losses already
++        # computed for the update, and CPU copies of the weights at the given fractions of n_epochs.
++        # Snapshots are off unless the config sets snapshot_fracs. Neither touches any RNG or the update.
++        self.epoch_losses = []
++        self.snapshots = []
++        fracs = train_params.get('snapshot_fracs') or []
++        self.snapshot_epochs = sorted({max(1, int(round(f * self.n_epochs))) for f in fracs})
+         self.batch_size = train_params['batch_size']
+         self.val_batch_size = train_params['val_batch_size']
+         self.kernel_batch_size = train_params['kernel_batch_size']
+@@ -272,6 +299,7 @@ class NMMR_Trainer_dSpriteExperiment(object):
+         # train model
+         for epoch in tqdm(range(self.n_epochs)):
+             permutation = torch.randperm(self.n_sample)
++            epoch_loss_sum, n_batches = 0.0, 0
+ 
+             for i in range(0, self.n_sample, self.batch_size):
+                 indices = permutation[i:i + self.batch_size]
+@@ -285,9 +313,18 @@ class NMMR_Trainer_dSpriteExperiment(object):
+                     dim=1)
+                 kernel_matrix_train = self.compute_kernel(kernel_inputs_train)
+ 
+-                causal_loss_train = NMMR_loss(pred_y, batch_y, kernel_matrix_train, self.loss_name)
++                causal_loss_train = NMMR_loss(pred_y, batch_y, kernel_matrix_train, self.loss_name,
++                                              n_train=self.n_sample)
+                 causal_loss_train.backward()
+                 optimizer.step()
++                epoch_loss_sum = epoch_loss_sum + causal_loss_train.detach()
++                n_batches += 1
++
++            # [diag-corrected patch] per-epoch diagnostics
++            self.epoch_losses.append(float(epoch_loss_sum) / n_batches)
++            if (epoch + 1) in self.snapshot_epochs:
++                self.snapshots.append((epoch + 1, {k: v.detach().cpu().clone()
++                                                   for k, v in model.state_dict().items()}))
+ 
+             # at the end of each epoch, log metrics
+             if self.log_metrics:

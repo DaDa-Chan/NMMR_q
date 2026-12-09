@@ -57,3 +57,6 @@ paper_backup_*/
 
 # Local working notes and review material (not for GitHub)
 work/
+
+# Upstream clone for the external Kompa baseline (patched locally, see external/kompa_nmmr/README.md)
+external/kompa_nmmr/upstream/
