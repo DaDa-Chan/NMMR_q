@@ -26,6 +26,9 @@ def run_sgd_protocol_experiment(
     q_u_frozen_config: str,
     q_v_frozen_config: str,
     output_dir: str,
+    q_absu_frozen_config: str = 'configs/sgd_frozen/q_absu_frozen_config.json',
+    h_rw_frozen_config: str = 'configs/sgd_frozen/h_rw_frozen_config.json',
+    q_rw_frozen_config: str = 'configs/sgd_frozen/q_rw_frozen_config.json',
 ):
     """
     SGD 的 P0/E1/E2 入口：只读取已通过 confirm 的 FrozenConfig，不运行 Optuna。
@@ -43,6 +46,10 @@ def run_sgd_protocol_experiment(
         "H-V": Path(h_v_frozen_config),
         "Q-U": Path(q_u_frozen_config),
         "Q-V": Path(q_v_frozen_config),
+        # Read only when a requested method needs them (nmmr_abs_uq, nmmr_c_tuned).
+        "Q-ABSU": Path(q_absu_frozen_config),
+        "H-RW": Path(h_rw_frozen_config),
+        "Q-RW": Path(q_rw_frozen_config),
     }
     summary = run_sgd_protocol(
         run_stage=run_stage,
@@ -84,6 +91,9 @@ if __name__ == "__main__":
     parser.add_argument('--h_v_frozen_config', type=str, default='configs/sgd_frozen/h_v_frozen_config.json')
     parser.add_argument('--q_u_frozen_config', type=str, default='configs/sgd_frozen/q_u_frozen_config.json')
     parser.add_argument('--q_v_frozen_config', type=str, default='configs/sgd_frozen/q_v_frozen_config.json')
+    parser.add_argument('--q_absu_frozen_config', type=str, default='configs/sgd_frozen/q_absu_frozen_config.json')
+    parser.add_argument('--h_rw_frozen_config', type=str, default='configs/sgd_frozen/h_rw_frozen_config.json')
+    parser.add_argument('--q_rw_frozen_config', type=str, default='configs/sgd_frozen/q_rw_frozen_config.json')
     parser.add_argument(
         '--output_dir', type=str, default=None,
         help="结果输出目录, 如 results/p0_s1_v1 (仅 SGD)。必须是全新的空目录: "
@@ -114,4 +124,7 @@ if __name__ == "__main__":
         q_u_frozen_config=args.q_u_frozen_config,
         q_v_frozen_config=args.q_v_frozen_config,
         output_dir=args.output_dir,
+        q_absu_frozen_config=args.q_absu_frozen_config,
+        h_rw_frozen_config=args.h_rw_frozen_config,
+        q_rw_frozen_config=args.q_rw_frozen_config,
     )

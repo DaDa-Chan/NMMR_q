@@ -26,7 +26,7 @@ from src.models.kernel_utils import (
 _Q_EXACT_BLOCKS = (False, False)
 from src.models.experiment_common import (
     to_bool, check_loss_name_matches_u_statistic, check_diag_weight_config, resolve_diag_tau,
-    resolve_checkpoint_criterion, TrainResult, read_grad_clip_norm,
+    resolve_checkpoint_criterion, TrainResult, read_grad_clip_norm, resolve_output_clip_rule,
 )
 from src.utils import get_device
 
@@ -124,9 +124,16 @@ class NMMR_Q_Trainer:
         # diag_tau=0 is the U-statistic without mutating the kernel matrix.
         self.checkpoint_criterion = resolve_checkpoint_criterion(train_params)
         self.q_val_loss = NMMR_Q_Loss(diag_tau=0.0) if self.checkpoint_criterion == "u_statistic" else None
+        # Absolute value of the batch U-statistic (the released DeepMMR code of
+        # Zhang et al.). With checkpoint_criterion="training_loss" the validation
+        # score is then |validation U| as well.
+        self.abs_u = to_bool(train_params.get('abs_u', False))
         self.q_loss = NMMR_Q_Loss(
-            use_u_statistic=self.train_params.get('use_u_statistic', False),
+            use_u_statistic=to_bool(self.train_params.get('use_u_statistic', False)),
+            abs_u=self.abs_u,
         )
+        # Signed validation U, recorded every epoch for an abs-U fit only.
+        self._signed_val_loss = NMMR_Q_Loss(diag_tau=0.0) if self.abs_u else None
 
         # These four switches are independent: logging must never change what
         # training actually does. A caller with no val_loader (e.g. a final
@@ -269,8 +276,11 @@ class NMMR_Q_Trainer:
         X_dim = train_dataset.X.shape[1]
         input_size = Z_dim + X_dim
 
-        model0 = NMMR_Q_common(input_dim=input_size, train_params=self.train_params)
-        model1 = NMMR_Q_common(input_dim=input_size, train_params=self.train_params)
+        # An output_clip_rule (HPO of the clipped methods) is resolved against the
+        # size of the dataset being cross-fitted; without the key this is a no-op.
+        model_params = resolve_output_clip_rule(self.train_params, len(train_dataset))
+        model0 = NMMR_Q_common(input_dim=input_size, train_params=model_params)
+        model1 = NMMR_Q_common(input_dim=input_size, train_params=model_params)
 
         model0.to(self.device)
         model1.to(self.device)
@@ -312,12 +322,20 @@ class NMMR_Q_Trainer:
         stop_reason = "max_epochs"
         stopped_early = False
         last_epoch = -1
+        # abs-U diagnostics: per-epoch counts of negative / all batch losses (both
+        # arms), the largest q prediction seen in training, signed validation U.
+        abs_neg_by_epoch: list = []
+        abs_n_by_epoch: list = []
+        abs_signed_val_curve: list = []
+        abs_max_q_train = torch.zeros((), device=self.device)
 
         for epoch in tqdm(range(self.n_epochs), desc="Epochs", disable=not verbose):
             last_epoch = epoch
             model0.train()
             model1.train()
             batch_nonfinite = torch.zeros((), dtype=torch.bool, device=self.device)
+            epoch_neg = torch.zeros((), dtype=torch.long, device=self.device)
+            epoch_n = 0
 
             for batch_data in train_loader:
                 batch_A = batch_data['A'].to(self.device)
@@ -354,6 +372,10 @@ class NMMR_Q_Trainer:
                     n_steps0 += 1
                     if not self.full_train_loss:
                         batch_nonfinite |= ~torch.isfinite(loss0.detach()).all()
+                    if self.abs_u:
+                        epoch_neg += (self.q_loss.last_signed_value < 0).sum()
+                        epoch_n += 1
+                        abs_max_q_train = torch.maximum(abs_max_q_train, pred0.detach().max().float())
 
                 mask1 = (batch_A > 0.5).squeeze()
                 if mask1.sum() > 1:
@@ -381,6 +403,14 @@ class NMMR_Q_Trainer:
                     n_steps1 += 1
                     if not self.full_train_loss:
                         batch_nonfinite |= ~torch.isfinite(loss1.detach()).all()
+                    if self.abs_u:
+                        epoch_neg += (self.q_loss.last_signed_value < 0).sum()
+                        epoch_n += 1
+                        abs_max_q_train = torch.maximum(abs_max_q_train, pred1.detach().max().float())
+
+            if self.abs_u:
+                abs_neg_by_epoch.append(int(epoch_neg.item()))
+                abs_n_by_epoch.append(epoch_n)
 
             if not self.use_validation:
                 continue
@@ -406,6 +436,11 @@ class NMMR_Q_Trainer:
                 val_Z = _select_rows(val_dataset.Z, val_indices).to(self.device)
                 val_X = _select_rows(val_dataset.X, val_indices).to(self.device)
                 k_val = self._compute_kernel_matrix(val_W, val_X)
+                if self.abs_u:
+                    # Before the training loss below, which zeroes k_val's diagonal in place.
+                    abs_signed_val_curve.append(self._q_loss_on_split(
+                        model0, model1, val_A, val_W, val_Z, val_X, k_val, loss_fn=self._signed_val_loss
+                    ).item())
                 causal_loss_val_full = self._q_loss_on_split(
                     model0, model1, val_A, val_W, val_Z, val_X, k_val, loss_fn=self.q_val_loss
                 )
@@ -461,7 +496,25 @@ class NMMR_Q_Trainer:
                 print("[Warning] validation never produced a finite score for this fold; "
                       "returning last-epoch weights instead of a selected-best checkpoint.")
 
+        abs_u_diagnostics = None
+        if self.abs_u:
+            n_batches = sum(abs_n_by_epoch)
+            first_neg = next((e for e, k in enumerate(abs_neg_by_epoch) if k > 0), None)
+            best_known = best_state_restored and best_epoch < len(abs_neg_by_epoch)
+            abs_u_diagnostics = {
+                "abs_u_neg_batch_share": (sum(abs_neg_by_epoch) / n_batches) if n_batches else None,
+                "abs_u_neg_batch_share_best_epoch": (
+                    abs_neg_by_epoch[best_epoch] / abs_n_by_epoch[best_epoch]
+                    if best_known and abs_n_by_epoch[best_epoch] else None),
+                "abs_u_first_neg_epoch": first_neg,
+                "abs_u_best_val_signed_u": (
+                    abs_signed_val_curve[best_epoch]
+                    if best_state_restored and best_epoch < len(abs_signed_val_curve) else None),
+                "abs_u_max_q_train": float(abs_max_q_train.item()),
+            }
+
         result = TrainResult(
+            abs_u_diagnostics=abs_u_diagnostics,
             best_epoch=best_epoch,
             best_val_score=best_val_score,
             last_epoch=last_epoch,

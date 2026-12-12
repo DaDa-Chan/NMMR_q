@@ -11,7 +11,8 @@ class NMMR_Q_Loss(nn.Module):
     
     def __init__(self,
                  use_u_statistic=False,
-                 diag_tau=None):
+                 diag_tau=None,
+                 abs_u=False):
         """
         diag_tau: None keeps the legacy behaviour (use_u_statistic picks the
             U- or V-statistic). A float tau >= 0 switches to the
@@ -21,12 +22,20 @@ class NMMR_Q_Loss(nn.Module):
             (tau = 1/(n_train-1) gives n/(n-1) times the full-sample V risk).
             The trainer may set this attribute after construction, once the
             training-set size is known.
+        abs_u: return the absolute value of the U-statistic, as in the
+            released DeepMMR code of Zhang et al. Requires use_u_statistic=True
+            and diag_tau=None. The signed value of the last call is kept in
+            `last_signed_value` (detached) for diagnostics.
         """
         super(NMMR_Q_Loss, self).__init__()
         if diag_tau is not None and use_u_statistic:
             raise ValueError("diag_tau cannot be combined with use_u_statistic=True.")
+        if abs_u and not use_u_statistic:
+            raise ValueError("abs_u=True requires use_u_statistic=True.")
         self.use_u_statistic = use_u_statistic
         self.diag_tau = diag_tau
+        self.abs_u = bool(abs_u)
+        self.last_signed_value = None
 
     def forward(self, q_pred_sub, mask_sub, kernel_matrix):
 
@@ -38,6 +47,8 @@ class NMMR_Q_Loss(nn.Module):
             residuals[mask_sub] = q_pred_sub - 1.0
 
         if self.diag_tau is not None:
+            if self.abs_u:
+                raise ValueError("abs_u=True cannot be combined with a diagonal weight (diag_tau).")
             return diag_weighted_loss(residuals, kernel_matrix, self.diag_tau)
 
         if self.use_u_statistic:
@@ -49,7 +60,11 @@ class NMMR_Q_Loss(nn.Module):
                 loss_val = loss_sum / (N * (N - 1))
             else:
                 loss_val = torch.tensor(0.0, device=kernel_matrix.device)
-                
+
+            if self.abs_u:
+                self.last_signed_value = loss_val.detach()
+                return torch.abs(loss_val)
+
         else:
             # V-statistic: 1 / N^2 * sum_{i,j} rho_i * rho_j * K_ij
             loss_sum = residuals.T @ kernel_matrix @ residuals

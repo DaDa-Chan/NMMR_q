@@ -54,6 +54,7 @@ from src.models.experiment_common import (
     build_fold_record,
     NoFiniteRound1TrialError,
     NoFiniteRound2CandidateError,
+    to_bool,
 )
 from src.utils import get_device, make_seed_bundle, set_random_seed
 
@@ -66,20 +67,58 @@ METHOD_IDS = ("H-U", "H-V", "Q-U", "Q-V")
 _METHOD_ID_TO_INT = {method_id: i for i, method_id in enumerate(METHOD_IDS)}
 DEFAULT_ROUND2_INIT_SEEDS = (11, 22, 33)
 
+# Methods tuned after the shared_v2 run (plan/论文补充/02_abs_u方案.md, section 4):
+#   Q-ABSU: treatment bridge with the absolute value of the batch U-statistic
+#           (the released DeepMMR code of Zhang et al.);
+#   H-RW, Q-RW: NMMR-RW (diagonal weight 1/(n_train-1) plus output clipping).
+# Each borrows the seeds of the shared_v2 method it is compared with, so its
+# Round 1 / Round 2 folds and Optuna sampler seed equal that method's.
+EXTENDED_METHOD_IDS = ("Q-ABSU", "H-RW", "Q-RW")
+ALL_METHOD_IDS = METHOD_IDS + EXTENDED_METHOD_IDS
+SEED_SOURCE_METHOD_ID = {"Q-ABSU": "Q-U", "H-RW": "H-V", "Q-RW": "Q-V"}
+_METHOD_ID_TO_INT.update({m: _METHOD_ID_TO_INT[src] for m, src in SEED_SOURCE_METHOD_ID.items()})
+
+# Train-param values every HPO candidate of an extended method must carry.
+# checkpoint_criterion="training_loss" reproduces the shared_v2 conditions:
+# shared_v2 ran before validation-U checkpointing became the default
+# (commit 657e5ea), so each candidate early-stopped on its own training loss.
+_RW_HPO_PARAMS = {"use_u_statistic": False, "diag_weight_rule": "corrected",
+                  "output_clip_rule": "sample_size", "checkpoint_criterion": "training_loss"}
+EXTENDED_HPO_PARAMS: Dict[str, Dict[str, Any]] = {
+    "Q-ABSU": {"use_u_statistic": True, "abs_u": True, "checkpoint_criterion": "training_loss"},
+    "H-RW": dict(_RW_HPO_PARAMS),
+    "Q-RW": dict(_RW_HPO_PARAMS),
+}
+
 
 def validate_method_ids(methods: List[str]) -> List[str]:
     """
-    Validate a list of method IDs (e.g. from --methods) against METHOD_IDS,
+    Validate a list of method IDs (e.g. from --methods) against ALL_METHOD_IDS,
     raising a clear error naming the bad entries instead of silently
     ignoring or mis-running them.
     """
-    unknown = [m for m in methods if m not in METHOD_IDS]
+    unknown = [m for m in methods if m not in ALL_METHOD_IDS]
     if unknown:
         raise ValueError(
             f"Unknown method id(s) {unknown}; expected a comma-separated "
-            f"subset of {METHOD_IDS}."
+            f"subset of {ALL_METHOD_IDS}."
         )
     return methods
+
+
+def check_extended_hpo_params(method_id: str, train_params: Dict[str, Any]) -> None:
+    """Raise unless an extended method's train_params carry its required values."""
+    required = EXTENDED_HPO_PARAMS.get(method_id)
+    if required is None:
+        return
+    for key, expected in required.items():
+        value = train_params.get(key)
+        if isinstance(expected, bool):
+            ok = value is not None and to_bool(value) == expected
+        else:
+            ok = value is not None and str(value).strip().lower() == expected
+        if not ok:
+            raise ValueError(f"{method_id} requires {key}={expected!r}; got {value!r}.")
 
 
 def _get_git_commit() -> str:
@@ -576,7 +615,7 @@ class FrozenConfig:
     learning_rate: Optional[float] = None
     l2_penalty: Optional[float] = None
     batch_size: Optional[int] = None
-    training_objective: str = ""  # "U" or "V"
+    training_objective: str = ""  # "U", "V", or an extended objective "ABSU" / "RW"
     hpo_scoring_objective: str = "held-out V-statistic moment risk (plan 5.4 / hpo_selection_plan 6.3-6.4)"
     kernel_rule: str = "median heuristic, frozen per fold from gradient_train only (plan 3.4/5.3)"
     scoring_kernel_rule: str = SCORING_KERNEL_RULE
@@ -637,7 +676,7 @@ class FrozenConfig:
         Reconstruct the literal train_params dict the trainer needs from
         this one frozen artifact (no separate "resolved params" file).
         """
-        return {
+        params = {
             "model_name": "nmmr_q" if model_kind == "Q" else "nmmr_h",
             "loss_name": f"{self.training_objective}_statistic",
             "use_u_statistic": self.training_objective == "U",
@@ -656,6 +695,19 @@ class FrozenConfig:
             "kernel_bandwidth_multiplier": self.kernel_bandwidth_multiplier,
             "log_metrics": False,
         }
+        # Extended objectives (see EXTENDED_METHOD_IDS). ABSU: the absolute-value
+        # U loss, early-stopped on |validation U| as in Zhang et al.'s code.
+        # RW: diagonal weight 1/(n_train-1) and output clipping at
+        # output_clip_levels(n); the formal protocol sets explicit clip levels,
+        # which take precedence over the rule. RW keeps the trainer's default
+        # checkpoint criterion, as every formal-run method does.
+        if self.training_objective == "ABSU":
+            params.update(loss_name="U_statistic", use_u_statistic=True, abs_u=True,
+                          checkpoint_criterion="training_loss")
+        elif self.training_objective == "RW":
+            params.update(loss_name="diag_corrected", use_u_statistic=False,
+                          diag_weight_rule="corrected", output_clip_rule="sample_size")
+        return params
 
     def save(self, path: Path) -> None:
         payload = asdict(self)
@@ -1141,9 +1193,10 @@ def run_hpo_study_for_method(
     run_and_confirm_method below for the full pipeline including confirm).
     """
     if method_id not in _METHOD_ID_TO_INT:
-        raise ValueError(f"Unknown method_id {method_id!r}; expected one of {METHOD_IDS}")
+        raise ValueError(f"Unknown method_id {method_id!r}; expected one of {ALL_METHOD_IDS}")
     model_kind, stat_kind = method_id.split("-")
-    expected_u_statistic = (stat_kind == "U")
+    expected_u_statistic = stat_kind in ("U", "ABSU")
+    check_extended_hpo_params(method_id, base_train_params)
     if bool(base_train_params.get("use_u_statistic", False)) != expected_u_statistic:
         raise ValueError(
             f"{method_id} implies use_u_statistic={expected_u_statistic}, but "
@@ -1498,6 +1551,10 @@ def evaluate_pilot_confirm(
     """
     model_kind, _ = frozen_config.method_id.split("-")
     resolved_train_params = frozen_config.to_train_params(model_kind)
+    if frozen_config.method_id in EXTENDED_HPO_PARAMS:
+        # Same checkpoint rule as the HPO candidates of this method.
+        resolved_train_params["checkpoint_criterion"] = (
+            EXTENDED_HPO_PARAMS[frozen_config.method_id]["checkpoint_criterion"])
     validate_frozen_config(resolved_train_params)
 
     set_random_seed(frozen_config.tuning_seed)

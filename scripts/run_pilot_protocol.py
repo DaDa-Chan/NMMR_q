@@ -101,7 +101,8 @@ def main():
     )
     parser.add_argument(
         "--methods", type=str, default=",".join(hp.METHOD_IDS),
-        help=f"Comma-separated subset of {hp.METHOD_IDS} to run (default: all four). "
+        help=f"Comma-separated subset of {hp.ALL_METHOD_IDS} to run (default: the four "
+             f"shared_v2 methods {hp.METHOD_IDS}). "
              f"e.g. --methods Q-U or --methods Q-U,Q-V",
     )
     parser.add_argument("--n_pilot_select", type=int, default=300)

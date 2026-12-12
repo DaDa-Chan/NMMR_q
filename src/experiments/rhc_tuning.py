@@ -67,9 +67,18 @@ S1_FROZEN_DIR = PROJECT_ROOT / "configs" / "sgd_frozen"
 DEFAULT_POOL_PATH = PROJECT_ROOT / "configs" / "rhc" / "candidate_pool_v2.json"
 
 TUNING_TASKS: Tuple[str, ...] = ("H-V", "Q-V", "H-U", "Q-U")
+# Tuned later, only on request (not in the default --tasks): the treatment
+# bridge of nmmr_abs_uq (plan/论文补充/02_abs_u方案.md, section 6.3). Its base
+# train params (batch size, abs_u, early stopping on |validation U|) come from
+# the S1 Q-ABSU frozen config; it reuses Q-U's seeds, so its inner folds and
+# initializations equal Q-U's.
+EXTENDED_TUNING_TASKS: Tuple[str, ...] = ("Q-ABSU",)
+ALL_TUNING_TASKS: Tuple[str, ...] = TUNING_TASKS + EXTENDED_TUNING_TASKS
+SEED_SOURCE_TASK: Dict[str, str] = {"Q-ABSU": "Q-U"}
 S1_FROZEN_FILES: Dict[str, str] = {
     "H-V": "h_v_frozen_config.json", "Q-V": "q_v_frozen_config.json",
     "H-U": "h_u_frozen_config.json", "Q-U": "q_u_frozen_config.json",
+    "Q-ABSU": "q_absu_frozen_config.json",
 }
 
 DEPTHS: Tuple[int, ...] = (2, 3, 4)
@@ -184,8 +193,8 @@ def load_candidate_pool(path: Path = DEFAULT_POOL_PATH) -> Tuple[List[Dict[str, 
 
 def s1_base_train_params(task: str, frozen_dir: Path = S1_FROZEN_DIR) -> Dict[str, Any]:
     """Everything except the searched coordinates, from the S1 frozen config."""
-    if task not in TUNING_TASKS:
-        raise ValueError(f"Unknown tuning task {task!r}; expected one of {TUNING_TASKS}.")
+    if task not in ALL_TUNING_TASKS:
+        raise ValueError(f"Unknown tuning task {task!r}; expected one of {ALL_TUNING_TASKS}.")
     frozen = FrozenConfig.load(Path(frozen_dir) / S1_FROZEN_FILES[task])
     if frozen.method_id != task:
         raise ValueError(f"S1 frozen config for {task} has method_id={frozen.method_id!r}.")
@@ -206,7 +215,7 @@ def candidate_train_params(base: Dict[str, Any], candidate: Dict[str, Any]) -> D
 
 def tuning_seeds(base_seed: int, task: str) -> Dict[str, Any]:
     """Inner split seed, screening seed and re-evaluation seeds of one task."""
-    bundle = make_seed_bundle(base_seed, TUNING_TASKS.index(task))
+    bundle = make_seed_bundle(base_seed, TUNING_TASKS.index(SEED_SOURCE_TASK.get(task, task)))
     reeval = [make_seed_bundle(bundle.tuning_seed, k).init_seed for k in range(1, N_REEVAL_SEEDS + 1)]
     return {"split_seed": bundle.split_seed, "screen_seed": bundle.init_seed, "reeval_seeds": reeval}
 

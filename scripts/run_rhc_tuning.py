@@ -40,7 +40,8 @@ def main() -> None:
                    help="which fixed pool --write_pool writes/checks")
     p.add_argument("--out_dir", type=Path)
     p.add_argument("--base_seed", type=int)
-    p.add_argument("--tasks", default=",".join(T.TUNING_TASKS))
+    p.add_argument("--tasks", default=",".join(T.TUNING_TASKS),
+                   help=f"comma-separated subset of {T.ALL_TUNING_TASKS} (default: {T.TUNING_TASKS})")
     p.add_argument("--outer_base_seed", type=int, help="stage-1 base seed (strict nested only)")
     p.add_argument("--outer_repetition", type=int)
     p.add_argument("--outer_fold", type=int, help="1-based outer fold whose training rows are tuned on")

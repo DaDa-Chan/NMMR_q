@@ -47,9 +47,10 @@ from src.experiments.sgd_experiment_protocol import (
 from src.models.experiment_common import output_clip_levels
 from src.utils import get_device, make_seed_bundle
 
-NEURAL_METHODS = ("nmmr_v", "nmmr_u", "nmmr_c", "nmmr_u_clip", "nmmr_c_noclip")
+NEURAL_METHODS = ("nmmr_v", "nmmr_u", "nmmr_c", "nmmr_u_clip", "nmmr_c_noclip", "nmmr_abs_uq")
 ALL_METHODS = NEURAL_METHODS + ("parametric_proximal",)
-CONFIG_SOURCE = {"nmmr_v": "V", "nmmr_c": "V", "nmmr_u": "U", "nmmr_u_clip": "U", "nmmr_c_noclip": "V"}
+CONFIG_SOURCE = {"nmmr_v": "V", "nmmr_c": "V", "nmmr_u": "U", "nmmr_u_clip": "U", "nmmr_c_noclip": "V",
+                 "nmmr_abs_uq": "ABSU"}
 H_CLIP_RHC = 60.0
 DEFAULT_N_SPLITS = 5
 
@@ -65,7 +66,10 @@ RESULT_COLUMNS = [
 # ---------------------------------------------------------------------------
 
 def load_stage0_configs(selected_dir: Path) -> Dict[str, Dict[str, Dict[str, Any]]]:
-    """{"V": {"H": params, "Q": params}, "U": {...}} from stage 0's selected.json files."""
+    """
+    {"V": {"H": params, "Q": params}, "U": {...}} from stage 0's selected.json files,
+    plus "ABSU" (H from H-U, Q from Q-ABSU) when Q-ABSU/selected.json exists.
+    """
     selected_dir = Path(selected_dir)
     out: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for objective in ("V", "U"):
@@ -73,6 +77,10 @@ def load_stage0_configs(selected_dir: Path) -> Dict[str, Dict[str, Dict[str, Any
         for bridge in ("H", "Q"):
             task = f"{bridge}-{objective}"
             out[objective][bridge] = load_selected(selected_dir / task / "selected.json", task)["train_params"]
+    absu_path = selected_dir / "Q-ABSU" / "selected.json"
+    if absu_path.exists():
+        out["ABSU"] = {"H": out["U"]["H"],
+                       "Q": load_selected(absu_path, "Q-ABSU")["train_params"]}
     return out
 
 
@@ -331,6 +339,11 @@ def run_rhc_protocol(frame: pd.DataFrame, out_dir: Path, base_seed: int, repetit
                     raise ValueError("NMMR methods need stage 0's selected configurations (selected_dir).")
                 configs = load_stage0_configs(selected_dir)
             fold_configs = [configs] * n_splits
+        needed = {CONFIG_SOURCE[m] for m in methods if m in NEURAL_METHODS}
+        missing = sorted(needed - set(fold_configs[0]))
+        if missing:
+            raise ValueError(f"No stage 0 configuration for {missing}: an nmmr_abs_uq run needs "
+                             "Q-ABSU/selected.json next to the H-U and Q-U selections.")
         if l2_override:
             bad = set(l2_override) - {"H", "Q"}
             if bad:

@@ -141,6 +141,33 @@ def output_clip_levels(n: int, q_base: float = 10.0, h_base: float = 20.0, n_ref
     return q_base * ratio, h_base * math.sqrt(ratio)
 
 
+OUTPUT_CLIP_RULES = ("sample_size",)
+
+
+def resolve_output_clip_rule(train_params: Dict[str, Any], n: int) -> Dict[str, Any]:
+    """
+    Resolve train_params['output_clip_rule'] into the numeric clip keys.
+
+    "sample_size" sets q_output_clip / h_output_clip to output_clip_levels(n),
+    the rule the formal protocol applies to the clipped methods, with n the
+    size of the dataset being cross-fitted (the pilot dataset during HPO, the
+    repetition's training sample in the formal runs). It is used by HPO, where
+    one config is evaluated on datasets of several sizes. Without the key the
+    params are returned unchanged. An explicit numeric clip key wins over the rule.
+    """
+    rule = train_params.get('output_clip_rule')
+    if rule is None:
+        return train_params
+    rule = str(rule).strip().lower()
+    if rule not in OUTPUT_CLIP_RULES:
+        raise ValueError(f"Unknown output_clip_rule {rule!r}; expected one of {OUTPUT_CLIP_RULES}.")
+    b_q, b_h = output_clip_levels(n)
+    resolved = {k: v for k, v in train_params.items() if k != 'output_clip_rule'}
+    resolved.setdefault('q_output_clip', b_q)
+    resolved.setdefault('h_output_clip', b_h)
+    return resolved
+
+
 def check_loss_name_matches_u_statistic(train_params: Dict[str, Any]) -> None:
     """
     Guard against a config where `loss_name` and `use_u_statistic` disagree
@@ -189,6 +216,15 @@ class TrainResult:
     n_steps_arm1: Optional[int] = None
     # Validation score of every epoch (the checkpoint criterion), in order.
     val_curve: Optional[List[float]] = None
+    # Only for the absolute-value U loss (abs_u=True); see abs_u_trace.
+    abs_u_diagnostics: Optional[Dict[str, Any]] = None
+
+
+def abs_u_trace(train_result: Optional["TrainResult"]) -> Dict[str, Any]:
+    """Per-fold diagnostics of an abs-U fit (empty for every other loss)."""
+    if train_result is None or not train_result.abs_u_diagnostics:
+        return {}
+    return dict(train_result.abs_u_diagnostics)
 
 
 def read_grad_clip_norm(train_params: Dict[str, Any]) -> Optional[float]:
@@ -497,6 +533,7 @@ def build_fold_record(
             "train_seconds": train_result.train_seconds,
             "n_nonfinite_train": train_result.n_nonfinite_train,
             "n_nonfinite_val": train_result.n_nonfinite_val,
+            **abs_u_trace(train_result),
         })
     if extra:
         record.update(extra)

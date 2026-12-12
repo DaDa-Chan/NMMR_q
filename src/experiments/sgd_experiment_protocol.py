@@ -96,7 +96,7 @@ from .scenarios import ScenarioSpec, get_scenario
 
 ALLOWED_METHODS: Tuple[str, ...] = (
     "oracle", "parametric_proximal", "nmmr_u", "nmmr_v", "nmmr_c", "nmmr_u_clip", "nmmr_v_clip",
-    "nmmr_c_noclip", "ls", "ls_qf", "2sls",
+    "nmmr_c_noclip", "nmmr_abs_uq", "nmmr_c_tuned", "ls", "ls_qf", "2sls",
 )
 # Neural MMR methods. nmmr_c is the corrected method
 # (diagonal weight tau = 1/(n_train-1) plus output clipping) and reuses the
@@ -106,7 +106,14 @@ ALLOWED_METHODS: Tuple[str, ...] = (
 # separates clipping from the diagonal weight on the U side. nmmr_c_noclip is
 # nmmr_c without output clipping; it shares nmmr_c's seed tag, so on the same
 # repetition the two start from the same initialization and differ only in the clipping.
-NMMR_METHODS: Tuple[str, ...] = ("nmmr_u", "nmmr_v", "nmmr_c", "nmmr_u_clip", "nmmr_v_clip", "nmmr_c_noclip")
+# nmmr_abs_uq is NMMR-U with the absolute value of the batch U-statistic on the
+# treatment bridge only (the released DeepMMR code of Zhang et al.): H reads the
+# H-U config, Q the separately tuned Q-ABSU config, which carries abs_u and
+# early stopping on |validation U|. It shares nmmr_u's seed tag, so its outcome
+# bridge is fitted exactly as nmmr_u's. nmmr_c_tuned is nmmr_c with its own tuned
+# configs (H-RW, Q-RW) instead of the borrowed H-V/Q-V; it shares nmmr_c's seed tag.
+NMMR_METHODS: Tuple[str, ...] = ("nmmr_u", "nmmr_v", "nmmr_c", "nmmr_u_clip", "nmmr_v_clip", "nmmr_c_noclip",
+                                 "nmmr_abs_uq", "nmmr_c_tuned")
 # Only these methods read a FrozenConfig -- oracle uses the scenario
 # registry's analytical truth, parametric_proximal/ls/ls_qf/2sls only ever
 # use the correct/naive functional FORM (parameters are estimated per fold, never frozen).
@@ -118,9 +125,11 @@ METHOD_FROZEN_IDS: Dict[str, Tuple[str, str]] = {
     "nmmr_u_clip": ("H-U", "Q-U"),
     "nmmr_v_clip": ("H-V", "Q-V"),
     "nmmr_c_noclip": ("H-V", "Q-V"),
+    "nmmr_abs_uq": ("H-U", "Q-ABSU"),
+    "nmmr_c_tuned": ("H-RW", "Q-RW"),
 }
 # Methods whose networks clip their outputs at output_clip_levels(n).
-CLIPPED_METHODS: Tuple[str, ...] = ("nmmr_c", "nmmr_u_clip", "nmmr_v_clip")
+CLIPPED_METHODS: Tuple[str, ...] = ("nmmr_c", "nmmr_u_clip", "nmmr_v_clip", "nmmr_c_tuned")
 # "ls"/"ls_qf"/"2sls" are each requested as ONE CLI token but always expand
 # into their two pre-defined propensity variants, one row each. Every other
 # method has no variant (kept as "" throughout).
@@ -134,8 +143,13 @@ _VARIANT_EXPANDED_METHODS: Tuple[str, ...] = ("ls", "ls_qf", "2sls")
 _SCENARIO_ORDINALS: Dict[str, int] = {"S1": 1, "S2": 2, "S3": 3, "S4": 4,
                                      "NL1": 11, "NL2": 12, "NL3": 13, "NL4": 14, "NL5": 15, "NL6": 16}
 _METHOD_TAGS: Dict[str, int] = {"nmmr_u": 101, "nmmr_v": 102, "nmmr_c": 103, "nmmr_u_clip": 104, "nmmr_v_clip": 105,
-                               "nmmr_c_noclip": 103}
+                               "nmmr_c_noclip": 103, "nmmr_abs_uq": 101, "nmmr_c_tuned": 103}
 _BRIDGE_TAGS: Dict[str, int] = {"H": 1, "Q": 0}
+# Per-fold abs-U diagnostics saved as q_<key> arrays in the predictions file.
+ABS_U_DIAGNOSTIC_KEYS: Tuple[str, ...] = (
+    "abs_u_neg_batch_share", "abs_u_neg_batch_share_best_epoch", "abs_u_first_neg_epoch",
+    "abs_u_best_val_signed_u", "abs_u_max_q_train",
+)
 
 RESULT_ROW_KEY_COLUMNS: List[str] = ["run_stage", "scenario", "n", "repetition", "method", "variant"]
 
@@ -1024,7 +1038,7 @@ def nmmr_method_param_overrides(method: str, n: int) -> Dict[str, Any]:
     if method in CLIPPED_METHODS:
         b_q, b_h = output_clip_levels(n)
         overrides.update(q_output_clip=b_q, h_output_clip=b_h)
-    if method in ("nmmr_c", "nmmr_c_noclip"):
+    if method in ("nmmr_c", "nmmr_c_noclip", "nmmr_c_tuned"):
         overrides.update(diag_weight_rule="corrected", use_u_statistic=False, loss_name="diag_corrected")
     return overrides
 
@@ -1338,6 +1352,14 @@ def compute_method_results(
         "q0_test": np.asarray(preds["q0_test"], dtype=float),
         "q1_test": np.asarray(preds["q1_test"], dtype=float),
     }
+    # abs-U training diagnostics of the treatment bridge, one value per fold, kept
+    # with the predictions (not in fold_diagnostics.csv, whose columns are fixed).
+    if method in NMMR_METHODS:
+        q_folds = preds["fold_diagnostics_q"]
+        if q_folds and "abs_u_neg_batch_share" in q_folds[0]:
+            for key in ABS_U_DIAGNOSTIC_KEYS:
+                prediction_payload[f"q_{key}"] = np.array(
+                    [np.nan if d.get(key) is None else d[key] for d in q_folds], dtype=float)
 
     return bridge_row, effect_row, fold_diag_rows, prediction_payload
 

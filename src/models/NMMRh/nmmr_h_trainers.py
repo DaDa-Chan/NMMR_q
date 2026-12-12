@@ -24,7 +24,7 @@ from src.models.kernel_utils import (
 _H_EXACT_BLOCKS = (True, False, False)
 from src.models.experiment_common import (
     to_bool, check_loss_name_matches_u_statistic, check_diag_weight_config, resolve_diag_tau,
-    resolve_checkpoint_criterion, TrainResult, read_grad_clip_norm,
+    resolve_checkpoint_criterion, TrainResult, read_grad_clip_norm, resolve_output_clip_rule,
 )
 from src.utils import get_device
 
@@ -113,6 +113,8 @@ class NMMR_H_Trainer:
         # Optional diagonal-weight rule; validated here,
         # resolved to a numeric tau in train() once the training-set size is known.
         check_diag_weight_config(train_params)
+        if to_bool(train_params.get('abs_u', False)):
+            raise ValueError("abs_u is implemented for the treatment bridge (NMMR_Q_Trainer) only.")
         self.h_loss = NMMR_H_Loss(use_u_statistic=self.train_params.get('use_u_statistic', False))
         # Validation score for early stopping / scheduler / best checkpoint.
         self.checkpoint_criterion = resolve_checkpoint_criterion(train_params)
@@ -237,7 +239,10 @@ class NMMR_H_Trainer:
         W_dim = train_dataset.W.shape[1]
         X_dim = train_dataset.X.shape[1]
         input_size = A_dim + W_dim + X_dim
-        model = MLP_for_NMMR(input_dim=input_size, train_params=self.train_params)
+        # An output_clip_rule (HPO of the clipped methods) is resolved against the
+        # size of the dataset being cross-fitted; without the key this is a no-op.
+        model = MLP_for_NMMR(input_dim=input_size,
+                             train_params=resolve_output_clip_rule(self.train_params, len(train_dataset)))
         model.to(self.device)
         optimizer = optim.Adam(list(model.parameters()), lr=self.learning_rate, weight_decay=self.l2_penalty)
 
