@@ -72,7 +72,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedKFold
 
 from src.data.ate.data_class import SGDDataset
-from src.models.experiment_common import _get_a_labels, output_clip_levels
+from src.models.experiment_common import EXTRA_DIAGNOSTIC_KEYS, _get_a_labels, output_clip_levels
 from src.models.hpo_protocol import (
     FrozenConfig,
     _dataframe_sha256,
@@ -96,7 +96,9 @@ from .scenarios import ScenarioSpec, get_scenario
 
 ALLOWED_METHODS: Tuple[str, ...] = (
     "oracle", "parametric_proximal", "nmmr_u", "nmmr_v", "nmmr_c", "nmmr_u_clip", "nmmr_v_clip",
-    "nmmr_c_noclip", "nmmr_abs_uq", "nmmr_c_tuned", "ls", "ls_qf", "2sls",
+    "nmmr_c_noclip", "nmmr_abs_uq", "nmmr_c_tuned", "nmmr_vfull",
+    "nmmr_vfb_a", "nmmr_vfb_b", "nmmr_vfb_bval", "nmmr_vfb_b_lr3", "nmmr_vfb_b_lr10",
+    "nmmr_c_rec", "nmmr_c_reshuffle", "ls", "ls_qf", "2sls",
 )
 # Neural MMR methods. nmmr_c is the corrected method
 # (diagonal weight tau = 1/(n_train-1) plus output clipping) and reuses the
@@ -112,8 +114,23 @@ ALLOWED_METHODS: Tuple[str, ...] = (
 # early stopping on |validation U|. It shares nmmr_u's seed tag, so its outcome
 # bridge is fitted exactly as nmmr_u's. nmmr_c_tuned is nmmr_c with its own tuned
 # configs (H-RW, Q-RW) instead of the borrowed H-V/Q-V; it shares nmmr_c's seed tag.
+# nmmr_vfull is the full-sample V fit: nmmr_c's configs, clipping, batch size and
+# schedule, but each batch row is paired with all gradient-training rows, so the
+# expected batch gradient is that of the full-sample V-statistic. NMMR-RW has the
+# same expected objective up to the factor n/(n-1), so the two differ only in the
+# gradient noise. It shares nmmr_c's seed tag (same initializations).
+# nmmr_vfb_* are full-batch V fits (exact gradient of c * R_V, c = n_tr/(n_tr-1), the
+# expected NMMR-RW batch loss) with nmmr_c's configs and clipping: _a follows the
+# mini-batch rules in pseudo-epochs of ceil(n_tr/b) steps (run A); _b trains to the
+# numerical convergence criterion and keeps the final networks (run B), _bval keeps the
+# lowest-validation checkpoint of the same trajectory, _b_lr3/_b_lr10 are run B at 3x/10x
+# the learning rate (pilot). nmmr_c_rec is nmmr_c that also records its training
+# objective (same training path); nmmr_c_reshuffle is nmmr_c with another batch order
+# (same initialization), the noise baseline. All share nmmr_c's seed tag.
 NMMR_METHODS: Tuple[str, ...] = ("nmmr_u", "nmmr_v", "nmmr_c", "nmmr_u_clip", "nmmr_v_clip", "nmmr_c_noclip",
-                                 "nmmr_abs_uq", "nmmr_c_tuned")
+                                 "nmmr_abs_uq", "nmmr_c_tuned", "nmmr_vfull",
+                                 "nmmr_vfb_a", "nmmr_vfb_b", "nmmr_vfb_bval", "nmmr_vfb_b_lr3", "nmmr_vfb_b_lr10",
+                                 "nmmr_c_rec", "nmmr_c_reshuffle")
 # Only these methods read a FrozenConfig -- oracle uses the scenario
 # registry's analytical truth, parametric_proximal/ls/ls_qf/2sls only ever
 # use the correct/naive functional FORM (parameters are estimated per fold, never frozen).
@@ -127,9 +144,27 @@ METHOD_FROZEN_IDS: Dict[str, Tuple[str, str]] = {
     "nmmr_c_noclip": ("H-V", "Q-V"),
     "nmmr_abs_uq": ("H-U", "Q-ABSU"),
     "nmmr_c_tuned": ("H-RW", "Q-RW"),
+    "nmmr_vfull": ("H-V", "Q-V"),
+    "nmmr_vfb_a": ("H-V", "Q-V"),
+    "nmmr_vfb_b": ("H-V", "Q-V"),
+    "nmmr_vfb_bval": ("H-V", "Q-V"),
+    "nmmr_vfb_b_lr3": ("H-V", "Q-V"),
+    "nmmr_vfb_b_lr10": ("H-V", "Q-V"),
+    "nmmr_c_rec": ("H-V", "Q-V"),
+    "nmmr_c_reshuffle": ("H-V", "Q-V"),
 }
 # Methods whose networks clip their outputs at output_clip_levels(n).
-CLIPPED_METHODS: Tuple[str, ...] = ("nmmr_c", "nmmr_u_clip", "nmmr_v_clip", "nmmr_c_tuned")
+CLIPPED_METHODS: Tuple[str, ...] = ("nmmr_c", "nmmr_u_clip", "nmmr_v_clip", "nmmr_c_tuned", "nmmr_vfull",
+                                     "nmmr_vfb_a", "nmmr_vfb_b", "nmmr_vfb_bval", "nmmr_vfb_b_lr3",
+                                     "nmmr_vfb_b_lr10", "nmmr_c_rec", "nmmr_c_reshuffle")
+# Full-batch V methods and their extra train_params (see check_full_batch_config).
+FULL_BATCH_METHOD_PARAMS: Dict[str, Dict[str, Any]] = {
+    "nmmr_vfb_a": {"full_batch_rule": "rw_aligned"},
+    "nmmr_vfb_b": {"full_batch_rule": "converge"},
+    "nmmr_vfb_bval": {"full_batch_rule": "converge", "full_batch_select": "best_val"},
+    "nmmr_vfb_b_lr3": {"full_batch_rule": "converge", "fb_lr_multiplier": 3.0},
+    "nmmr_vfb_b_lr10": {"full_batch_rule": "converge", "fb_lr_multiplier": 10.0},
+}
 # "ls"/"ls_qf"/"2sls" are each requested as ONE CLI token but always expand
 # into their two pre-defined propensity variants, one row each. Every other
 # method has no variant (kept as "" throughout).
@@ -143,7 +178,10 @@ _VARIANT_EXPANDED_METHODS: Tuple[str, ...] = ("ls", "ls_qf", "2sls")
 _SCENARIO_ORDINALS: Dict[str, int] = {"S1": 1, "S2": 2, "S3": 3, "S4": 4,
                                      "NL1": 11, "NL2": 12, "NL3": 13, "NL4": 14, "NL5": 15, "NL6": 16}
 _METHOD_TAGS: Dict[str, int] = {"nmmr_u": 101, "nmmr_v": 102, "nmmr_c": 103, "nmmr_u_clip": 104, "nmmr_v_clip": 105,
-                               "nmmr_c_noclip": 103, "nmmr_abs_uq": 101, "nmmr_c_tuned": 103}
+                               "nmmr_c_noclip": 103, "nmmr_abs_uq": 101, "nmmr_c_tuned": 103,
+                               "nmmr_vfull": 103, "nmmr_vfb_a": 103, "nmmr_vfb_b": 103, "nmmr_vfb_bval": 103,
+                               "nmmr_vfb_b_lr3": 103, "nmmr_vfb_b_lr10": 103, "nmmr_c_rec": 103,
+                               "nmmr_c_reshuffle": 103}
 _BRIDGE_TAGS: Dict[str, int] = {"H": 1, "Q": 0}
 # Per-fold abs-U diagnostics saved as q_<key> arrays in the predictions file.
 ABS_U_DIAGNOSTIC_KEYS: Tuple[str, ...] = (
@@ -1038,8 +1076,18 @@ def nmmr_method_param_overrides(method: str, n: int) -> Dict[str, Any]:
     if method in CLIPPED_METHODS:
         b_q, b_h = output_clip_levels(n)
         overrides.update(q_output_clip=b_q, h_output_clip=b_h)
-    if method in ("nmmr_c", "nmmr_c_noclip", "nmmr_c_tuned"):
+    if method in ("nmmr_c", "nmmr_c_noclip", "nmmr_c_tuned", "nmmr_c_rec", "nmmr_c_reshuffle"):
         overrides.update(diag_weight_rule="corrected", use_u_statistic=False, loss_name="diag_corrected")
+    if method == "nmmr_c_rec":
+        overrides.update(record_train_objective=True)
+    if method == "nmmr_c_reshuffle":
+        overrides.update(reshuffle_offset=1)
+    if method in FULL_BATCH_METHOD_PARAMS:
+        overrides.update(diag_weight_rule=None, use_u_statistic=False, loss_name="V_full_batch",
+                         **FULL_BATCH_METHOD_PARAMS[method])
+    if method == "nmmr_vfull":
+        overrides.update(full_pairing=True, diag_weight_rule=None, use_u_statistic=False,
+                         loss_name="V_full_pairing")
     return overrides
 
 
@@ -1360,6 +1408,12 @@ def compute_method_results(
             for key in ABS_U_DIAGNOSTIC_KEYS:
                 prediction_payload[f"q_{key}"] = np.array(
                     [np.nan if d.get(key) is None else d[key] for d in q_folds], dtype=float)
+        # Full-batch V and training-objective diagnostics, one value per fold and bridge.
+        for prefix, folds in (("h", preds["fold_diagnostics_h"]), ("q", q_folds)):
+            for key in EXTRA_DIAGNOSTIC_KEYS:
+                if folds and key in folds[0]:
+                    prediction_payload[f"{prefix}_{key}"] = np.array(
+                        [np.nan if d.get(key) is None else d[key] for d in folds], dtype=float)
 
     return bridge_row, effect_row, fold_diag_rows, prediction_payload
 
@@ -1437,6 +1491,15 @@ def build_run_config(
             "output_clip_rule": "B_q = 10*log(n)/log(500), B_h = 20*sqrt(log(n)/log(500)), n = repetition training size",
             "nmmr_c_overrides": "diag_weight_rule=corrected (tau = 1/(n_train-1)), loss_name=diag_corrected, plus output clipping",
         }
+        if any(m in FULL_BATCH_METHOD_PARAMS for m in nmmr_in_run):
+            config["nmmr_settings"]["full_batch_overrides"] = {
+                m: FULL_BATCH_METHOD_PARAMS[m] for m in nmmr_in_run if m in FULL_BATCH_METHOD_PARAMS}
+            config["nmmr_settings"]["full_batch_note"] = (
+                "loss c * R_V (c = n_tr/(n_tr-1)), nmmr_c's configs and clipping; see check_full_batch_config")
+        if "nmmr_vfull" in nmmr_in_run:
+            config["nmmr_settings"]["nmmr_vfull_overrides"] = (
+                "full_pairing=True (each batch row paired with all gradient-training rows; expected gradient = "
+                "grad of full-sample V), loss_name=V_full_pairing, plus output clipping; H-V/Q-V configs")
     if "ls" in methods:
         # Fixed cfP settings, recorded for reproducibility (not tuned, not a CLI flag).
         config["ls_settings"] = {

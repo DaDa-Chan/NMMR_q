@@ -1,4 +1,6 @@
+import copy
 import math
+from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -85,6 +87,305 @@ def resolve_diag_tau(train_params: Dict[str, Any], n_train: int) -> Optional[flo
     if batch_size < 2:
         raise ValueError("diag_weight_rule='fixed_alpha' needs batch_size >= 2.")
     return float(train_params['diag_alpha']) / (batch_size - 1)
+
+
+def check_full_pairing_config(train_params: Dict[str, Any]) -> bool:
+    """
+    Whether the training loss is the full-pairing V loss (train_params['full_pairing']):
+    every batch row is paired with all gradient-training rows, so the expected
+    batch loss and gradient are those of the full-sample V-statistic. It trains
+    the V objective, so it cannot be combined with use_u_statistic, a diagonal
+    rule or abs_u.
+    """
+    if not to_bool(train_params.get('full_pairing', False)):
+        return False
+    if to_bool(train_params.get('use_u_statistic', False)):
+        raise ValueError("full_pairing cannot be combined with use_u_statistic=True.")
+    if check_diag_weight_config(train_params) is not None:
+        raise ValueError("full_pairing cannot be combined with a diag_weight_rule.")
+    if to_bool(train_params.get('abs_u', False)):
+        raise ValueError("full_pairing cannot be combined with abs_u.")
+    loss_name = train_params.get('loss_name')
+    if loss_name is not None and str(loss_name).strip().lower() == "u_statistic":
+        raise ValueError("full_pairing trains the V objective; loss_name must not be 'U_statistic'.")
+    if train_params.get('full_batch_rule') is not None:
+        raise ValueError("full_pairing cannot be combined with full_batch_rule.")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Full-batch V training (exact gradient of c * R_V, c = n_tr / (n_tr - 1))
+# ---------------------------------------------------------------------------
+
+FULL_BATCH_RULES = ("rw_aligned", "converge")
+FULL_BATCH_SELECT = ("final", "best_val")
+# Defaults of the "converge" rule; each can be overridden by the train_params key of the same name.
+FULL_BATCH_DEFAULTS: Dict[str, Any] = {
+    "fb_max_steps": 50000,     # step cap
+    "fb_window": 1000,         # window of the relative-decrease check
+    "fb_rel_tol": 1e-4,        # relative decrease of J over the window
+    "fb_grad_tol": 1e-3,       # full-gradient norm relative to its first-step value
+    "fb_val_every": 10,        # steps between validation scores (recorded; used by select="best_val")
+    "fb_lr_multiplier": 1.0,   # learning rate = frozen learning rate x this
+}
+
+
+def check_full_batch_config(train_params: Dict[str, Any]) -> Optional[str]:
+    """
+    Validate the full-batch V options and return the rule, or None when the
+    trainer runs its usual mini-batch loop.
+
+      full_batch_rule:   "rw_aligned" -- the mini-batch rules of the frozen config
+                         (early stopping, ReduceLROnPlateau on the validation score,
+                         epoch cap) counted in pseudo-epochs of ceil(n_tr / batch_size)
+                         exact-gradient steps, with the device's precision (AMP on CUDA);
+                         "converge" -- float32, no early stopping, the scheduler on the
+                         training objective J, stopped by the numerical convergence
+                         criterion (FULL_BATCH_DEFAULTS).
+      full_batch_select: "final" (default) or "best_val" (the checkpoint with the lowest
+                         validation score on the same trajectory); "converge" only.
+
+    The loss is c * R_V with c = n_tr / (n_tr - 1), the expected NMMR-RW batch loss, so
+    with the same weight decay both have the same training objective
+    J = c * R_V + (lambda / 2) * ||theta||^2.
+    """
+    rule = train_params.get('full_batch_rule')
+    if rule is None:
+        if train_params.get('full_batch_select') is not None:
+            raise ValueError("full_batch_select requires full_batch_rule.")
+        return None
+    rule = str(rule).strip().lower()
+    if rule not in FULL_BATCH_RULES:
+        raise ValueError(f"Unknown full_batch_rule {rule!r}; expected one of {FULL_BATCH_RULES}.")
+    if to_bool(train_params.get('use_u_statistic', False)):
+        raise ValueError("full_batch_rule cannot be combined with use_u_statistic=True.")
+    if check_diag_weight_config(train_params) is not None:
+        raise ValueError("full_batch_rule cannot be combined with a diag_weight_rule.")
+    if to_bool(train_params.get('abs_u', False)):
+        raise ValueError("full_batch_rule cannot be combined with abs_u.")
+    if to_bool(train_params.get('full_pairing', False)):
+        raise ValueError("full_batch_rule cannot be combined with full_pairing.")
+    select = str(train_params.get('full_batch_select') or "final").strip().lower()
+    if select not in FULL_BATCH_SELECT:
+        raise ValueError(f"Unknown full_batch_select {select!r}; expected one of {FULL_BATCH_SELECT}.")
+    if select != "final" and rule != "converge":
+        raise ValueError("full_batch_select='best_val' is only defined for full_batch_rule='converge'.")
+    return rule
+
+
+def full_batch_options(train_params: Dict[str, Any]) -> Dict[str, Any]:
+    """FULL_BATCH_DEFAULTS overridden by train_params, plus the selection rule."""
+    out = {k: train_params.get(k, v) for k, v in FULL_BATCH_DEFAULTS.items()}
+    out["fb_max_steps"] = int(out["fb_max_steps"])
+    out["fb_window"] = int(out["fb_window"])
+    out["fb_val_every"] = int(out["fb_val_every"])
+    for k in ("fb_rel_tol", "fb_grad_tol", "fb_lr_multiplier"):
+        out[k] = float(out[k])
+    if out["fb_max_steps"] < 1 or out["fb_window"] < 1 or out["fb_val_every"] < 1 or out["fb_lr_multiplier"] <= 0:
+        raise ValueError(f"Invalid full-batch options: {out}.")
+    out["select"] = str(train_params.get('full_batch_select') or "final").strip().lower()
+    return out
+
+
+def l2_value(nets) -> torch.Tensor:
+    """(1/2) * sum of squared parameters over the given networks (Adam's weight_decay penalty without lambda)."""
+    total = None
+    for net in nets:
+        for p in net.parameters():
+            v = p.detach().float().pow(2).sum()
+            total = v if total is None else total + v
+    return 0.5 * total
+
+
+def _full_grad_sq(nets, l2: float) -> torch.Tensor:
+    """Squared norm of grad(c * R_V) + lambda * theta, as a 0-d tensor (no device sync)."""
+    total = None
+    for net in nets:
+        for p in net.parameters():
+            g = p.grad.detach().float() if p.grad is not None else torch.zeros_like(p, dtype=torch.float32)
+            v = (g + l2 * p.detach().float()).pow(2).sum()
+            total = v if total is None else total + v
+    return total
+
+
+def _full_grad_norm(nets, l2: float) -> float:
+    """Norm of grad(c * R_V) + lambda * theta: Adam adds the weight decay inside step(), so .grad lacks it."""
+    return math.sqrt(float(_full_grad_sq(nets, l2).item()))
+
+
+def run_full_batch(nets, optimizers, objective, val_score, *, rule: str, steps_per_epoch: int,
+                   train_params: Dict[str, Any], l2: float, use_amp: bool, scaler, grad_clip_norm,
+                   min_delta: float) -> Dict[str, Any]:
+    """
+    Exact-gradient training loop shared by the NMMR H and Q trainers.
+
+    nets / optimizers: parallel lists (Q: one network and one Adam per arm).
+    objective(): the training loss c * R_V summed over nets (a scalar tensor with gradients);
+                 it is called inside autocast when use_amp.
+    val_score(): the checkpoint criterion on the validation split (float; called under no_grad).
+    min_delta: the trainer's early-stopping min_delta (its own default when the config has none).
+
+    Leaves the networks at the selected parameters and returns a dict of what happened
+    (see the keys at the end).
+    """
+    params_all = [p for net in nets for p in net.parameters()]
+
+    def take_states():
+        return [copy.deepcopy(net.state_dict()) for net in nets]
+
+    def load_states(states):
+        for net, st in zip(nets, states):
+            net.load_state_dict(st)
+
+    def score_now():
+        for net in nets:
+            net.eval()
+        with torch.no_grad():
+            v = float(val_score())
+        for net in nets:
+            net.train()
+        return v
+
+    def clip_grads():
+        if grad_clip_norm is not None:
+            torch.nn.utils.clip_grad_norm_(params_all, grad_clip_norm)
+
+    sched_factor = train_params.get('scheduler_factor', 0.5)
+    sched_min_lr = train_params.get('scheduler_min_lr', 1e-6)
+    use_scheduler = to_bool(train_params.get('use_scheduler', True))
+    val_curve: List[float] = []
+    n_nonfinite_train = n_nonfinite_val = n_lr_reductions = 0
+    for net in nets:
+        net.train()
+
+    if rule == "rw_aligned":
+        n_epochs = int(train_params['n_epochs'])
+        patience = train_params.get('patience', 20)
+        use_early_stopping = to_bool(train_params.get('use_early_stopping', True))
+        schedulers = [torch.optim.lr_scheduler.ReduceLROnPlateau(
+            opt, mode='min', factor=sched_factor, patience=train_params.get('scheduler_patience', 5),
+            min_lr=sched_min_lr) for opt in optimizers] if use_scheduler else []
+        best, best_states, best_epoch, counter = None, None, None, 0
+        stop_reason, last_epoch, n_steps = "max_epochs", -1, 0
+        for epoch in range(n_epochs):
+            last_epoch = epoch
+            for _ in range(steps_per_epoch):
+                for opt in optimizers:
+                    opt.zero_grad()
+                with torch.amp.autocast(device_type='cuda', enabled=use_amp):
+                    loss = objective()
+                if not math.isfinite(float(loss.detach().item())):
+                    n_nonfinite_train += 1
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                    if grad_clip_norm is not None:
+                        for opt in optimizers:
+                            scaler.unscale_(opt)
+                        clip_grads()
+                    for opt in optimizers:
+                        scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    clip_grads()
+                    for opt in optimizers:
+                        opt.step()
+                n_steps += 1
+            score = score_now()
+            val_curve.append(score)
+            if not math.isfinite(score):
+                n_nonfinite_val += 1
+                continue
+            if schedulers:
+                lr_before = optimizers[0].param_groups[0]['lr']
+                for sch in schedulers:
+                    sch.step(score)
+                if optimizers[0].param_groups[0]['lr'] < lr_before:
+                    n_lr_reductions += 1
+            if best is None or score < best - min_delta:
+                best, best_states, best_epoch, counter = score, take_states(), epoch, 0
+            else:
+                counter += 1
+                if use_early_stopping and counter >= patience:
+                    stop_reason = "early_stopping"
+                    break
+        restored = best_states is not None
+        if restored:
+            load_states(best_states)
+        else:
+            stop_reason = "no_valid_checkpoint"
+        return {"best_index": best_epoch if restored else 0, "best_val_score": best, "last_index": last_epoch,
+                "stop_reason": stop_reason, "stopped_early": stop_reason == "early_stopping",
+                "best_state_restored": restored, "n_steps": n_steps, "n_lr_reductions": n_lr_reductions,
+                "final_lr": optimizers[0].param_groups[0]['lr'], "val_curve": val_curve,
+                "n_nonfinite_train": n_nonfinite_train, "n_nonfinite_val": n_nonfinite_val,
+                "fb_rel_decrease": None, "fb_grad_ratio": None}
+
+    if rule != "converge":
+        raise ValueError(f"Unknown full_batch_rule {rule!r}.")
+    opts = full_batch_options(train_params)
+    for opt in optimizers:
+        for g in opt.param_groups:
+            g['lr'] = g['lr'] * opts["fb_lr_multiplier"]
+    sched_patience = int(train_params.get('scheduler_patience', 5)) * steps_per_epoch
+    schedulers = [torch.optim.lr_scheduler.ReduceLROnPlateau(
+        opt, mode='min', factor=sched_factor, patience=sched_patience, min_lr=sched_min_lr)
+        for opt in optimizers] if use_scheduler else []
+    window = deque(maxlen=opts["fb_window"] + 1)
+    g0 = None
+    rel = grad_ratio = None
+    best, best_states, best_step = None, None, None
+    stop_reason, step = "max_steps", -1
+    for step in range(opts["fb_max_steps"]):
+        for opt in optimizers:
+            opt.zero_grad()
+        loss = objective()
+        loss.backward()
+        # One device sync per step: J (with the L2 term) and the full-gradient norm together.
+        j, gsq = torch.stack([loss.detach().float() + l2 * l2_value(nets), _full_grad_sq(nets, l2)]).tolist()
+        gnorm = math.sqrt(max(gsq, 0.0))
+        if g0 is None:
+            g0 = gnorm if gnorm > 0 else 1.0
+        if not math.isfinite(j):
+            n_nonfinite_train += 1
+            stop_reason = "nonfinite"
+            break
+        clip_grads()
+        for opt in optimizers:
+            opt.step()
+        if schedulers:
+            lr_before = optimizers[0].param_groups[0]['lr']
+            for sch in schedulers:
+                sch.step(j)
+            if optimizers[0].param_groups[0]['lr'] < lr_before:
+                n_lr_reductions += 1
+        window.append(j)
+        grad_ratio = gnorm / g0
+        if step % opts["fb_val_every"] == 0:
+            score = score_now()
+            val_curve.append(score)
+            if not math.isfinite(score):
+                n_nonfinite_val += 1
+            elif opts["select"] == "best_val" and (best is None or score < best):
+                best, best_states, best_step = score, take_states(), step
+        if len(window) == window.maxlen:
+            rel = (window[0] - window[-1]) / max(abs(window[0]), 1e-12)
+            if rel < opts["fb_rel_tol"] and grad_ratio < opts["fb_grad_tol"]:
+                stop_reason = "converged"
+                break
+    restored = True
+    best_index = step
+    if opts["select"] == "best_val":
+        if best_states is not None:
+            load_states(best_states)
+            best_index = best_step
+        else:
+            restored = False
+    return {"best_index": best_index, "best_val_score": best, "last_index": step, "stop_reason": stop_reason,
+            "stopped_early": False, "best_state_restored": restored, "n_steps": step + 1,
+            "n_lr_reductions": n_lr_reductions, "final_lr": optimizers[0].param_groups[0]['lr'],
+            "val_curve": val_curve, "n_nonfinite_train": n_nonfinite_train, "n_nonfinite_val": n_nonfinite_val,
+            "fb_rel_decrease": rel, "fb_grad_ratio": grad_ratio}
 
 
 CHECKPOINT_CRITERIA = ("u_statistic", "training_loss")
@@ -218,6 +519,8 @@ class TrainResult:
     val_curve: Optional[List[float]] = None
     # Only for the absolute-value U loss (abs_u=True); see abs_u_trace.
     abs_u_diagnostics: Optional[Dict[str, Any]] = None
+    # Full-batch V runs and the training-objective record (record_train_objective); see extra_trace.
+    extra_diagnostics: Optional[Dict[str, Any]] = None
 
 
 def abs_u_trace(train_result: Optional["TrainResult"]) -> Dict[str, Any]:
@@ -225,6 +528,34 @@ def abs_u_trace(train_result: Optional["TrainResult"]) -> Dict[str, Any]:
     if train_result is None or not train_result.abs_u_diagnostics:
         return {}
     return dict(train_result.abs_u_diagnostics)
+
+
+# Numeric per-fold keys of TrainResult.extra_diagnostics (the simulation protocol stores them
+# with the predictions as h_<key> / q_<key>).
+EXTRA_DIAGNOSTIC_KEYS: Tuple[str, ...] = (
+    "fb_steps", "fb_rel_decrease", "fb_grad_ratio", "fb_final_lr", "fb_lr_multiplier",
+    "train_rv", "train_ru", "train_j",
+)
+
+
+def reshuffle_global_rng(offset: Optional[int]) -> None:
+    """
+    Reseed the global torch RNG from its current state and `offset` (train_params
+    'reshuffle_offset'). Called by the trainers after the networks are initialized,
+    it changes only the mini-batch order of the shuffled DataLoader (which draws from
+    the global RNG), not the initialization or the inner validation split. None: no-op.
+    """
+    if offset is None:
+        return
+    drawn = int(torch.randint(0, 2 ** 31 - 1, (1,)).item())
+    torch.manual_seed((drawn * 1000003 + int(offset)) % (2 ** 63 - 1))
+
+
+def extra_trace(train_result: Optional["TrainResult"]) -> Dict[str, Any]:
+    """Per-fold full-batch / training-objective diagnostics (empty when none were recorded)."""
+    if train_result is None or not train_result.extra_diagnostics:
+        return {}
+    return dict(train_result.extra_diagnostics)
 
 
 def read_grad_clip_norm(train_params: Dict[str, Any]) -> Optional[float]:

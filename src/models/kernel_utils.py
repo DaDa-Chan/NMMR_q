@@ -161,3 +161,52 @@ def block_kernel_matrix(blocks, form: str, sigmas, multiplier: float, exact):
             k = part if k is None else k * part
         return k
     raise ValueError(f"block_kernel_matrix does not handle kernel_form={form!r}.")
+
+
+# ---------------------------------------------------------------------------
+# Rectangular kernels and the full-pairing V loss
+# ---------------------------------------------------------------------------
+
+def gaussian_cross_kernel(rows: torch.Tensor, cols: torch.Tensor, sigma: float, col_chunk: int = 2048) -> torch.Tensor:
+    """
+    Gaussian kernel matrix [m, n] between rows [m, d] and cols [n, d], with the
+    same formula as G_kernel (exp(-sum_d (x_d - y_d)^2 / sigma)), so that
+    gaussian_cross_kernel(x, x, s) equals the square matrix the trainers build.
+    The [d, m, n] broadcast is formed over column chunks to bound memory.
+    """
+    t1 = rows.T.unsqueeze(2)
+    # Keep the [d, m, chunk] broadcast below about 4e7 elements (whole-training-set kernels).
+    col_chunk = max(1, min(col_chunk, int(4e7 // max(1, rows.shape[0] * rows.shape[1]))))
+    parts = []
+    for s in range(0, cols.shape[0], col_chunk):
+        t2 = cols[s:s + col_chunk].T.unsqueeze(1)
+        parts.append(G_kernel(t1, t2, sigma=sigma, gamma=None))
+    return torch.cat(parts, dim=1)
+
+
+def block_cross_kernel(row_blocks, col_blocks, form: str, sigmas, multiplier: float, exact) -> torch.Tensor:
+    """Rectangular counterpart of block_kernel_matrix: kernel [m, n] between two row sets."""
+    if form == "block_scaled":
+        return gaussian_cross_kernel(_scaled_concat(row_blocks), _scaled_concat(col_blocks), sigmas[0] * multiplier)
+    if form == "product":
+        k = None
+        for br, bc, s, ex in zip(row_blocks, col_blocks, sigmas, exact):
+            if ex:
+                part = (br.reshape(-1, 1) == bc.reshape(1, -1)).to(br.dtype)
+            else:
+                part = gaussian_cross_kernel(br, bc, s * multiplier)
+            k = part if k is None else k * part
+        return k
+    raise ValueError(f"block_cross_kernel does not handle kernel_form={form!r}.")
+
+
+def full_pairing_loss(r_batch: torch.Tensor, cross_kernel: torch.Tensor, r_all: torch.Tensor) -> torch.Tensor:
+    """
+    Full-pairing V loss r_B^T K[B, :] r / (b n) for a batch B of b training rows
+    paired with all n training rows (r_batch [b, 1], cross_kernel [b, n], r_all [n, 1]).
+    When r_batch and r_all both carry gradients, its value and its gradient have
+    expectation R_V = r^T K r / n^2 and grad R_V over a uniformly drawn batch:
+    the gradient of the full-sample V-statistic, without the in-batch diagonal term.
+    Returns a [1, 1] tensor.
+    """
+    return (r_batch.T @ cross_kernel @ r_all) / (r_batch.shape[0] * r_all.shape[0])

@@ -17,7 +17,11 @@ Per repetition:
    (``compute_influence_ci``).
 
 Methods: NMMR-V and NMMR-U use their own tuned configurations; NMMR-RW
-(``nmmr_c``) uses the V configuration and NMMR-U+clip the U configuration,
+(``nmmr_c``) and the full-sample V fit (``nmmr_vfull``, every batch row
+paired with all gradient-training rows), NMMR-V+clip (``nmmr_v_clip``, the
+clipping sensitivity of NMMR-V) and the full-batch V fits (``nmmr_vfb_*``, see
+``check_full_batch_config``) use the V configuration and
+NMMR-U+clip the U configuration,
 with the same overrides as S1 (``nmmr_method_param_overrides``) except that
 the H clipping level is fixed at ``H_CLIP_RHC`` (twice the outcome range).
 The parametric proximal baseline is fitted on the same folds.
@@ -47,9 +51,12 @@ from src.experiments.sgd_experiment_protocol import (
 from src.models.experiment_common import output_clip_levels
 from src.utils import get_device, make_seed_bundle
 
-NEURAL_METHODS = ("nmmr_v", "nmmr_u", "nmmr_c", "nmmr_u_clip", "nmmr_c_noclip", "nmmr_abs_uq")
+NEURAL_METHODS = ("nmmr_v", "nmmr_u", "nmmr_c", "nmmr_u_clip", "nmmr_c_noclip", "nmmr_abs_uq", "nmmr_vfull",
+                  "nmmr_v_clip", "nmmr_vfb_a", "nmmr_vfb_b", "nmmr_vfb_bval", "nmmr_vfb_b_lr3", "nmmr_vfb_b_lr10")
 ALL_METHODS = NEURAL_METHODS + ("parametric_proximal",)
-CONFIG_SOURCE = {"nmmr_v": "V", "nmmr_c": "V", "nmmr_u": "U", "nmmr_u_clip": "U", "nmmr_c_noclip": "V",
+CONFIG_SOURCE = {"nmmr_v": "V", "nmmr_c": "V", "nmmr_u": "U", "nmmr_u_clip": "U", "nmmr_c_noclip": "V", "nmmr_vfull": "V",
+                 "nmmr_v_clip": "V", "nmmr_vfb_a": "V", "nmmr_vfb_b": "V", "nmmr_vfb_bval": "V",
+                 "nmmr_vfb_b_lr3": "V", "nmmr_vfb_b_lr10": "V",
                  "nmmr_abs_uq": "ABSU"}
 H_CLIP_RHC = 60.0
 DEFAULT_N_SPLITS = 5

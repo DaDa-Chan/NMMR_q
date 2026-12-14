@@ -20,6 +20,7 @@ from src.models.NMMRq.nmmr_q_model import NMMR_Q_common, NMMR_Q_DualModel
 from src.models.kernel_utils import (
     fit_sigma, G_kernel, calculate_kernel_matrix_batched,
     resolve_kernel_form, fit_block_kernel, block_kernel_matrix, resolve_x_kernel_scale,
+    gaussian_cross_kernel, block_cross_kernel, full_pairing_loss,
 )
 
 # Kernel blocks of q: (W), (X); no block is matched exactly.
@@ -27,6 +28,7 @@ _Q_EXACT_BLOCKS = (False, False)
 from src.models.experiment_common import (
     to_bool, check_loss_name_matches_u_statistic, check_diag_weight_config, resolve_diag_tau,
     resolve_checkpoint_criterion, TrainResult, read_grad_clip_norm, resolve_output_clip_rule,
+    check_full_pairing_config, check_full_batch_config, run_full_batch, l2_value, reshuffle_global_rng,
 )
 from src.utils import get_device
 
@@ -132,6 +134,15 @@ class NMMR_Q_Trainer:
             use_u_statistic=to_bool(self.train_params.get('use_u_statistic', False)),
             abs_u=self.abs_u,
         )
+        # Full-pairing V: each batch row is paired with all gradient-training rows
+        # (expected batch gradient = gradient of the full-sample V-statistic).
+        self.full_pairing = check_full_pairing_config(train_params)
+        # Full-batch V (exact gradient of c * R_V; see check_full_batch_config); None: mini-batch loop.
+        self.full_batch_rule = check_full_batch_config(train_params)
+        # Record R_V, R_U and J of the returned networks on their gradient-training rows (evaluation only).
+        self.record_train_objective = to_bool(train_params.get('record_train_objective', False))
+        # Reseed the batch order only (same initialization and inner split); None keeps the default.
+        self.reshuffle_offset = train_params.get('reshuffle_offset')
         # Signed validation U, recorded every epoch for an abs-U fit only.
         self._signed_val_loss = NMMR_Q_Loss(diag_tau=0.0) if self.abs_u else None
 
@@ -195,6 +206,34 @@ class NMMR_Q_Trainer:
             gamma=None,
         )
         return k_matrix
+
+    def _compute_cross_kernel(self, w_rows, x_rows, w_cols, x_cols):
+        """
+        Training kernel [m, n] between two row sets on (W, X), with the frozen
+        training bandwidth; the rectangular form of _compute_kernel_matrix.
+        """
+        if self._frozen_sigma is None:
+            raise RuntimeError("Kernel bandwidth has not been frozen yet; call _freeze_kernel_bandwidth first.")
+        if self.kernel_form != "joint":
+            return block_cross_kernel([w_rows, self._scale_x(x_rows)], [w_cols, self._scale_x(x_cols)],
+                                      self.kernel_form, self._block_sigmas, self.kernel_bandwidth_multiplier,
+                                      _Q_EXACT_BLOCKS)
+        return gaussian_cross_kernel(torch.cat([w_rows, x_rows], dim=1), torch.cat([w_cols, x_cols], dim=1),
+                                     self._frozen_sigma)
+
+    @staticmethod
+    def _arm_residuals(model, mask, Z, X):
+        """Residuals 1{A = a} q_a(Z, X) - 1 of one arm's bridge on all given rows ([N, 1])."""
+        r = torch.full((Z.shape[0], 1), -1.0, device=Z.device, dtype=Z.dtype)
+        if mask.sum() > 0:
+            r[mask] = model(torch.cat((Z[mask], X[mask]), dim=1)).to(r.dtype) - 1.0
+        return r
+
+    def _full_pairing_arm_loss(self, model, mask_b, batch_Z, batch_X, k_cross, train_mask, train_Z, train_X):
+        """Full-pairing V loss of one arm; returns (loss, batch predictions of that arm)."""
+        r_b = self._arm_residuals(model, mask_b, batch_Z, batch_X)
+        r_all = self._arm_residuals(model, train_mask, train_Z, train_X)
+        return full_pairing_loss(r_b, k_cross, r_all).squeeze(), r_b[mask_b] + 1.0
 
     def _compute_reference_kernel_matrix(self, w, x):
         """
@@ -295,6 +334,21 @@ class NMMR_Q_Trainer:
         self._freeze_kernel_bandwidth(train_W_all, train_X_all)
         # Resolve the diagonal weight from the gradient-training size (None keeps legacy U/V).
         self.q_loss.diag_tau = resolve_diag_tau(self.train_params, len(train_indices) if train_indices is not None else len(train_dataset))
+        if self.full_pairing:
+            fp_A = _select_rows(train_dataset.A, train_indices).to(self.device)
+            fp_Z = _select_rows(train_dataset.Z, train_indices).to(self.device)
+            fp_mask0 = (fp_A < 0.5).reshape(-1)
+            fp_mask1 = (fp_A > 0.5).reshape(-1)
+
+        if self.full_batch_rule is not None or self.record_train_objective:
+            tr_A = _select_rows(train_dataset.A, train_indices).to(self.device)
+            tr_Z = _select_rows(train_dataset.Z, train_indices).to(self.device)
+        if self.full_batch_rule is not None:
+            if not self.use_validation:
+                raise ValueError("full_batch_rule requires use_validation=True.")
+            return self._train_full_batch(model0, model1, optimizer0, optimizer1,
+                                          (tr_A, train_W_all, tr_Z, train_X_all), val_dataset, val_indices, start_time)
+        reshuffle_global_rng(self.reshuffle_offset)
 
         scheduler0 = scheduler1 = None
         if self.use_scheduler:
@@ -344,19 +398,26 @@ class NMMR_Q_Trainer:
                 batch_X = batch_data['X'].to(self.device)
 
                 with torch.no_grad():
-                    kernel_matrix = self._compute_kernel_matrix(batch_W, batch_X)
+                    if self.full_pairing:
+                        kernel_matrix = self._compute_cross_kernel(batch_W, batch_X, train_W_all, train_X_all)
+                    else:
+                        kernel_matrix = self._compute_kernel_matrix(batch_W, batch_X)
 
                 mask0 = (batch_A < 0.5).squeeze()
                 if mask0.sum() > 1:
                     optimizer0.zero_grad()
                     inputs0 = torch.cat((batch_Z[mask0], batch_X[mask0]), dim=1)
                     with torch.amp.autocast(device_type='cuda', enabled=self.use_amp):
-                        pred0 = model0(inputs0)
-                        loss0 = self.q_loss(
-                            q_pred_sub=pred0,
-                            mask_sub=mask0,
-                            kernel_matrix=kernel_matrix
-                        )
+                        if self.full_pairing:
+                            loss0, pred0 = self._full_pairing_arm_loss(
+                                model0, mask0, batch_Z, batch_X, kernel_matrix, fp_mask0, fp_Z, train_X_all)
+                        else:
+                            pred0 = model0(inputs0)
+                            loss0 = self.q_loss(
+                                q_pred_sub=pred0,
+                                mask_sub=mask0,
+                                kernel_matrix=kernel_matrix
+                            )
                     if self.scaler:
                         self.scaler.scale(loss0).backward()
                         if self.grad_clip_norm is not None:
@@ -382,12 +443,16 @@ class NMMR_Q_Trainer:
                     optimizer1.zero_grad()
                     inputs1 = torch.cat((batch_Z[mask1], batch_X[mask1]), dim=1)
                     with torch.amp.autocast(device_type='cuda', enabled=self.use_amp):
-                        pred1 = model1(inputs1)
-                        loss1 = self.q_loss(
-                            q_pred_sub=pred1,
-                            mask_sub=mask1,
-                            kernel_matrix=kernel_matrix
-                        )
+                        if self.full_pairing:
+                            loss1, pred1 = self._full_pairing_arm_loss(
+                                model1, mask1, batch_Z, batch_X, kernel_matrix, fp_mask1, fp_Z, train_X_all)
+                        else:
+                            pred1 = model1(inputs1)
+                            loss1 = self.q_loss(
+                                q_pred_sub=pred1,
+                                mask_sub=mask1,
+                                kernel_matrix=kernel_matrix
+                            )
                     if self.scaler:
                         self.scaler.scale(loss1).backward()
                         if self.grad_clip_norm is not None:
@@ -532,6 +597,78 @@ class NMMR_Q_Trainer:
             n_steps_arm1=n_steps1,
             val_curve=val_curve,
             seed=self.random_seed,
+        )
+        if self.record_train_objective:
+            result.extra_diagnostics = self._train_objective(model0, model1, tr_A, train_W_all, tr_Z, train_X_all)
+        return NMMR_Q_DualModel(model0, model1), result
+
+    def _train_objective(self, model0, model1, A, W, Z, X) -> Dict[str, float]:
+        """
+        R_V, R_U (summed over the two arms) and J = c * R_V + (lambda / 2) * ||theta||^2
+        (c = n / (n - 1)) of the two arm networks on the given gradient-training rows,
+        in float32 with the training kernel.
+        """
+        n = A.shape[0]
+        with torch.no_grad():
+            k = self._compute_cross_kernel(W, X, W, X).float()
+            kd = torch.diagonal(k)
+            rv = ru = 0.0
+            for net, mask in ((model0, (A < 0.5).reshape(-1)), (model1, (A > 0.5).reshape(-1))):
+                r = self._arm_residuals(net, mask, Z, X).float()
+                quad = float((r.T @ k @ r).item())
+                rv += quad / n ** 2
+                ru += (quad - float((r.squeeze(-1) ** 2 * kd).sum().item())) / (n * (n - 1))
+            j = n / (n - 1) * rv + self.l2_penalty * float(l2_value([model0, model1]).item())
+        return {"train_rv": rv, "train_ru": ru, "train_j": j}
+
+    def _train_full_batch(self, model0, model1, optimizer0, optimizer1, train_rows, val_dataset, val_indices,
+                          start_time):
+        """Full-batch V training (run_full_batch) of both arms on precomputed training and validation kernels."""
+        A, W, Z, X = train_rows
+        n = A.shape[0]
+        if n < 2:
+            raise ValueError("full_batch_rule needs at least 2 gradient-training rows.")
+        c = n / (n - 1)
+        mask0 = (A < 0.5).reshape(-1)
+        mask1 = (A > 0.5).reshape(-1)
+        v_A = _select_rows(val_dataset.A, val_indices).to(self.device)
+        v_W = _select_rows(val_dataset.W, val_indices).to(self.device)
+        v_Z = _select_rows(val_dataset.Z, val_indices).to(self.device)
+        v_X = _select_rows(val_dataset.X, val_indices).to(self.device)
+        with torch.no_grad():
+            k_train = self._compute_cross_kernel(W, X, W, X)
+            k_val = self._compute_kernel_matrix(v_W, v_X)
+
+        def objective():
+            r0 = self._arm_residuals(model0, mask0, Z, X)
+            r1 = self._arm_residuals(model1, mask1, Z, X)
+            return c * (full_pairing_loss(r0, k_train, r0) + full_pairing_loss(r1, k_train, r1)).squeeze()
+
+        def val_score():
+            return self._q_loss_on_split(model0, model1, v_A, v_W, v_Z, v_X, k_val, loss_fn=self.q_val_loss).item()
+
+        rule = self.full_batch_rule
+        use_amp = self.use_amp and rule == "rw_aligned"
+        info = run_full_batch(
+            [model0, model1], [optimizer0, optimizer1], objective, val_score, rule=rule,
+            steps_per_epoch=math.ceil(n / self.batch_size), train_params=self.train_params,
+            l2=self.l2_penalty, use_amp=use_amp, scaler=self.scaler if use_amp else None,
+            grad_clip_norm=self.grad_clip_norm,
+            min_delta=self.train_params.get('early_stopping_min_delta', 5e-5),
+        )
+        extra = {"fb_steps": info["n_steps"], "fb_rel_decrease": info["fb_rel_decrease"],
+                 "fb_grad_ratio": info["fb_grad_ratio"], "fb_final_lr": info["final_lr"],
+                 "fb_lr_multiplier": float(self.train_params.get('fb_lr_multiplier', 1.0)) if rule == "converge" else 1.0,
+                 **self._train_objective(model0, model1, A, W, Z, X)}
+        result = TrainResult(
+            best_epoch=info["best_index"], best_val_score=info["best_val_score"], last_epoch=info["last_index"],
+            stopped_early=info["stopped_early"], stop_reason=info["stop_reason"],
+            n_lr_reductions=info["n_lr_reductions"], final_learning_rate=info["final_lr"],
+            train_seconds=time.monotonic() - start_time, best_state_restored=info["best_state_restored"],
+            n_nonfinite_train=info["n_nonfinite_train"], n_nonfinite_val=info["n_nonfinite_val"],
+            kernel_bandwidth=self._frozen_sigma, seed=self.random_seed, n_steps=info["n_steps"],
+            n_steps_arm0=info["n_steps"], n_steps_arm1=info["n_steps"],
+            val_curve=info["val_curve"], extra_diagnostics=extra,
         )
         return NMMR_Q_DualModel(model0, model1), result
 

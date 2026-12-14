@@ -34,6 +34,7 @@ from src.models.experiment_common import (
     NoFiniteRound1TrialError,
     training_trace,
     abs_u_trace,
+    extra_trace,
 )
 from src.utils import get_device, empty_device_cache, set_random_seed, make_seed_bundle
 
@@ -564,6 +565,7 @@ def _run_cross_fitting(data_name:str,
             "train_seconds": fold_train_result.train_seconds,
             **training_trace(fold_train_result, train_params),
             **abs_u_trace(fold_train_result),
+            **extra_trace(fold_train_result),
         })
 
         empty_device_cache(trainer.device)
