@@ -60,3 +60,6 @@ work/
 
 # Upstream clone for the external Kompa baseline (patched locally, see external/kompa_nmmr/README.md)
 external/kompa_nmmr/upstream/
+
+# Light Tunnel identification diagnostics (local only; outputs live under results/, already ignored)
+scripts/lt_identification_diagnostics.py
