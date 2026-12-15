@@ -70,7 +70,8 @@ from src.utils import get_device, make_seed_bundle
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 NMMR_METHODS = ("nmmr_v", "nmmr_v_clip", "nmmr_c", "nmmr_u_clip", "nmmr_vfull",
-                "nmmr_vfb_a", "nmmr_vfb_b", "nmmr_vfb_bval", "nmmr_vfb_b_lr3", "nmmr_vfb_b_lr10")
+                "nmmr_vfb_a", "nmmr_vfb_b", "nmmr_vfb_bval", "nmmr_vfb_b_lr3", "nmmr_vfb_b_lr10",
+                "nmmr_vfb_b_lbfgs", "nmmr_vfb_b_slow")
 REFERENCE_METHODS = ("naive", "ols_x", "backdoor_u")
 ALL_METHODS = NMMR_METHODS + REFERENCE_METHODS
 INIT_TAG = "nmmr_v"          # shared seed tag: all NMMR methods use the same initializations

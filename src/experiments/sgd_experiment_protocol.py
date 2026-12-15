@@ -98,7 +98,7 @@ ALLOWED_METHODS: Tuple[str, ...] = (
     "oracle", "parametric_proximal", "nmmr_u", "nmmr_v", "nmmr_c", "nmmr_u_clip", "nmmr_v_clip",
     "nmmr_c_noclip", "nmmr_abs_uq", "nmmr_c_tuned", "nmmr_vfull",
     "nmmr_vfb_a", "nmmr_vfb_b", "nmmr_vfb_bval", "nmmr_vfb_b_lr3", "nmmr_vfb_b_lr10",
-    "nmmr_c_rec", "nmmr_c_reshuffle", "ls", "ls_qf", "2sls",
+    "nmmr_vfb_b_lbfgs", "nmmr_vfb_b_slow", "nmmr_c_rec", "nmmr_c_reshuffle", "ls", "ls_qf", "2sls",
 )
 # Neural MMR methods. nmmr_c is the corrected method
 # (diagonal weight tau = 1/(n_train-1) plus output clipping) and reuses the
@@ -130,7 +130,7 @@ ALLOWED_METHODS: Tuple[str, ...] = (
 NMMR_METHODS: Tuple[str, ...] = ("nmmr_u", "nmmr_v", "nmmr_c", "nmmr_u_clip", "nmmr_v_clip", "nmmr_c_noclip",
                                  "nmmr_abs_uq", "nmmr_c_tuned", "nmmr_vfull",
                                  "nmmr_vfb_a", "nmmr_vfb_b", "nmmr_vfb_bval", "nmmr_vfb_b_lr3", "nmmr_vfb_b_lr10",
-                                 "nmmr_c_rec", "nmmr_c_reshuffle")
+                                 "nmmr_vfb_b_lbfgs", "nmmr_vfb_b_slow", "nmmr_c_rec", "nmmr_c_reshuffle")
 # Only these methods read a FrozenConfig -- oracle uses the scenario
 # registry's analytical truth, parametric_proximal/ls/ls_qf/2sls only ever
 # use the correct/naive functional FORM (parameters are estimated per fold, never frozen).
@@ -150,13 +150,16 @@ METHOD_FROZEN_IDS: Dict[str, Tuple[str, str]] = {
     "nmmr_vfb_bval": ("H-V", "Q-V"),
     "nmmr_vfb_b_lr3": ("H-V", "Q-V"),
     "nmmr_vfb_b_lr10": ("H-V", "Q-V"),
+    "nmmr_vfb_b_lbfgs": ("H-V", "Q-V"),
+    "nmmr_vfb_b_slow": ("H-V", "Q-V"),
     "nmmr_c_rec": ("H-V", "Q-V"),
     "nmmr_c_reshuffle": ("H-V", "Q-V"),
 }
 # Methods whose networks clip their outputs at output_clip_levels(n).
 CLIPPED_METHODS: Tuple[str, ...] = ("nmmr_c", "nmmr_u_clip", "nmmr_v_clip", "nmmr_c_tuned", "nmmr_vfull",
                                      "nmmr_vfb_a", "nmmr_vfb_b", "nmmr_vfb_bval", "nmmr_vfb_b_lr3",
-                                     "nmmr_vfb_b_lr10", "nmmr_c_rec", "nmmr_c_reshuffle")
+                                     "nmmr_vfb_b_lr10", "nmmr_vfb_b_lbfgs", "nmmr_vfb_b_slow", "nmmr_c_rec",
+                                     "nmmr_c_reshuffle")
 # Full-batch V methods and their extra train_params (see check_full_batch_config).
 FULL_BATCH_METHOD_PARAMS: Dict[str, Dict[str, Any]] = {
     "nmmr_vfb_a": {"full_batch_rule": "rw_aligned"},
@@ -164,6 +167,9 @@ FULL_BATCH_METHOD_PARAMS: Dict[str, Dict[str, Any]] = {
     "nmmr_vfb_bval": {"full_batch_rule": "converge", "full_batch_select": "best_val"},
     "nmmr_vfb_b_lr3": {"full_batch_rule": "converge", "fb_lr_multiplier": 3.0},
     "nmmr_vfb_b_lr10": {"full_batch_rule": "converge", "fb_lr_multiplier": 10.0},
+    # Pilot alternatives for run B: L-BFGS, and Adam with a slower learning-rate decay.
+    "nmmr_vfb_b_lbfgs": {"full_batch_rule": "converge", "fb_optimizer": "lbfgs"},
+    "nmmr_vfb_b_slow": {"full_batch_rule": "converge", "fb_sched_patience": 1000, "fb_min_lr": 1e-5},
 }
 # "ls"/"ls_qf"/"2sls" are each requested as ONE CLI token but always expand
 # into their two pre-defined propensity variants, one row each. Every other
@@ -180,7 +186,8 @@ _SCENARIO_ORDINALS: Dict[str, int] = {"S1": 1, "S2": 2, "S3": 3, "S4": 4,
 _METHOD_TAGS: Dict[str, int] = {"nmmr_u": 101, "nmmr_v": 102, "nmmr_c": 103, "nmmr_u_clip": 104, "nmmr_v_clip": 105,
                                "nmmr_c_noclip": 103, "nmmr_abs_uq": 101, "nmmr_c_tuned": 103,
                                "nmmr_vfull": 103, "nmmr_vfb_a": 103, "nmmr_vfb_b": 103, "nmmr_vfb_bval": 103,
-                               "nmmr_vfb_b_lr3": 103, "nmmr_vfb_b_lr10": 103, "nmmr_c_rec": 103,
+                               "nmmr_vfb_b_lr3": 103, "nmmr_vfb_b_lr10": 103, "nmmr_vfb_b_lbfgs": 103,
+                               "nmmr_vfb_b_slow": 103, "nmmr_c_rec": 103,
                                "nmmr_c_reshuffle": 103}
 _BRIDGE_TAGS: Dict[str, int] = {"H": 1, "Q": 0}
 # Per-fold abs-U diagnostics saved as q_<key> arrays in the predictions file.

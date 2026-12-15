@@ -123,10 +123,14 @@ FULL_BATCH_SELECT = ("final", "best_val")
 FULL_BATCH_DEFAULTS: Dict[str, Any] = {
     "fb_max_steps": 50000,     # step cap
     "fb_window": 1000,         # window of the relative-decrease check
-    "fb_rel_tol": 1e-4,        # relative decrease of J over the window
+    "fb_rel_tol": 1e-4,        # |relative change| of J over the window (a rise does not count as converged)
     "fb_grad_tol": 1e-3,       # full-gradient norm relative to its first-step value
     "fb_val_every": 10,        # steps between validation scores (recorded; used by select="best_val")
-    "fb_lr_multiplier": 1.0,   # learning rate = frozen learning rate x this
+    "fb_lr_multiplier": 1.0,   # learning rate = frozen learning rate x this (Adam)
+    "fb_optimizer": "adam",    # "adam" (the trainer's Adam) or "lbfgs" (strong-Wolfe L-BFGS, no learning rate)
+    "fb_sched_patience": None, # Adam: scheduler patience in steps; None = scheduler_patience x ceil(n_tr/b)
+    "fb_min_lr": None,         # Adam: scheduler floor; None = scheduler_min_lr
+    "fb_lbfgs_history": 50,    # L-BFGS history size
 }
 
 
@@ -176,6 +180,10 @@ def check_full_batch_config(train_params: Dict[str, Any]) -> Optional[str]:
 def full_batch_options(train_params: Dict[str, Any]) -> Dict[str, Any]:
     """FULL_BATCH_DEFAULTS overridden by train_params, plus the selection rule."""
     out = {k: train_params.get(k, v) for k, v in FULL_BATCH_DEFAULTS.items()}
+    out["fb_optimizer"] = str(out["fb_optimizer"]).strip().lower()
+    if out["fb_optimizer"] not in ("adam", "lbfgs"):
+        raise ValueError(f"Unknown fb_optimizer {out['fb_optimizer']!r}; expected 'adam' or 'lbfgs'.")
+    out["fb_lbfgs_history"] = int(out["fb_lbfgs_history"])
     out["fb_max_steps"] = int(out["fb_max_steps"])
     out["fb_window"] = int(out["fb_window"])
     out["fb_val_every"] = int(out["fb_val_every"])
@@ -324,35 +332,62 @@ def run_full_batch(nets, optimizers, objective, val_score, *, rule: str, steps_p
     if rule != "converge":
         raise ValueError(f"Unknown full_batch_rule {rule!r}.")
     opts = full_batch_options(train_params)
-    for opt in optimizers:
-        for g in opt.param_groups:
-            g['lr'] = g['lr'] * opts["fb_lr_multiplier"]
-    sched_patience = int(train_params.get('scheduler_patience', 5)) * steps_per_epoch
-    schedulers = [torch.optim.lr_scheduler.ReduceLROnPlateau(
-        opt, mode='min', factor=sched_factor, patience=sched_patience, min_lr=sched_min_lr)
-        for opt in optimizers] if use_scheduler else []
+    lbfgs = None
+    if opts["fb_optimizer"] == "lbfgs":
+        # One L-BFGS iteration (strong-Wolfe line search) per step on J with the L2 term written
+        # into the closure; the trainer's Adam optimizers and the scheduler are not used.
+        lbfgs = torch.optim.LBFGS(params_all, lr=1.0, max_iter=1, history_size=opts["fb_lbfgs_history"],
+                                  line_search_fn="strong_wolfe", tolerance_grad=0.0, tolerance_change=0.0)
+        schedulers = []
+    else:
+        for opt in optimizers:
+            for g in opt.param_groups:
+                g['lr'] = g['lr'] * opts["fb_lr_multiplier"]
+        sched_patience = (int(opts["fb_sched_patience"]) if opts["fb_sched_patience"] is not None
+                          else int(train_params.get('scheduler_patience', 5)) * steps_per_epoch)
+        floor = float(opts["fb_min_lr"]) if opts["fb_min_lr"] is not None else sched_min_lr
+        schedulers = [torch.optim.lr_scheduler.ReduceLROnPlateau(
+            opt, mode='min', factor=sched_factor, patience=sched_patience, min_lr=floor)
+            for opt in optimizers] if use_scheduler else []
+
+    def lbfgs_closure():
+        lbfgs.zero_grad()
+        total = objective() + l2 * 0.5 * sum(p.float().pow(2).sum() for p in params_all)
+        total.backward()
+        return total
     window = deque(maxlen=opts["fb_window"] + 1)
     g0 = None
     rel = grad_ratio = None
     best, best_states, best_step = None, None, None
     stop_reason, step = "max_steps", -1
     for step in range(opts["fb_max_steps"]):
-        for opt in optimizers:
-            opt.zero_grad()
-        loss = objective()
-        loss.backward()
-        # One device sync per step: J (with the L2 term) and the full-gradient norm together.
-        j, gsq = torch.stack([loss.detach().float() + l2 * l2_value(nets), _full_grad_sq(nets, l2)]).tolist()
-        gnorm = math.sqrt(max(gsq, 0.0))
-        if g0 is None:
-            g0 = gnorm if gnorm > 0 else 1.0
-        if not math.isfinite(j):
-            n_nonfinite_train += 1
-            stop_reason = "nonfinite"
-            break
-        clip_grads()
-        for opt in optimizers:
-            opt.step()
+        if lbfgs is not None:
+            # J before the step; the gradient left by the last closure call (it already includes lambda*theta).
+            j = float(lbfgs.step(lbfgs_closure).detach().item())
+            gnorm = math.sqrt(max(float(_full_grad_sq(nets, 0.0).item()), 0.0))
+            if g0 is None:
+                g0 = gnorm if gnorm > 0 else 1.0
+            if not math.isfinite(j):
+                n_nonfinite_train += 1
+                stop_reason = "nonfinite"
+                break
+        else:
+            for opt in optimizers:
+                opt.zero_grad()
+            loss = objective()
+            loss.backward()
+            # One device sync per step: J (with the L2 term) and the full-gradient norm together.
+            j, gsq = torch.stack([loss.detach().float() + l2 * l2_value(nets), _full_grad_sq(nets, l2)]).tolist()
+            gnorm = math.sqrt(max(gsq, 0.0))
+            if g0 is None:
+                g0 = gnorm if gnorm > 0 else 1.0
+            if not math.isfinite(j):
+                n_nonfinite_train += 1
+                stop_reason = "nonfinite"
+                break
+            clip_grads()
+            for opt in optimizers:
+                opt.step()
         if schedulers:
             lr_before = optimizers[0].param_groups[0]['lr']
             for sch in schedulers:
@@ -370,7 +405,9 @@ def run_full_batch(nets, optimizers, objective, val_score, *, rule: str, steps_p
                 best, best_states, best_step = score, take_states(), step
         if len(window) == window.maxlen:
             rel = (window[0] - window[-1]) / max(abs(window[0]), 1e-12)
-            if rel < opts["fb_rel_tol"] and grad_ratio < opts["fb_grad_tol"]:
+            # |rel|: J must be flat over the window; a negative rel (J rose, e.g. Adam oscillating)
+            # is not convergence. fb_rel_decrease keeps the signed value.
+            if abs(rel) < opts["fb_rel_tol"] and grad_ratio < opts["fb_grad_tol"]:
                 stop_reason = "converged"
                 break
     restored = True
@@ -383,7 +420,8 @@ def run_full_batch(nets, optimizers, objective, val_score, *, rule: str, steps_p
             restored = False
     return {"best_index": best_index, "best_val_score": best, "last_index": step, "stop_reason": stop_reason,
             "stopped_early": False, "best_state_restored": restored, "n_steps": step + 1,
-            "n_lr_reductions": n_lr_reductions, "final_lr": optimizers[0].param_groups[0]['lr'],
+            "n_lr_reductions": n_lr_reductions,
+            "final_lr": float("nan") if lbfgs is not None else optimizers[0].param_groups[0]['lr'],
             "val_curve": val_curve, "n_nonfinite_train": n_nonfinite_train, "n_nonfinite_val": n_nonfinite_val,
             "fb_rel_decrease": rel, "fb_grad_ratio": grad_ratio}
 
