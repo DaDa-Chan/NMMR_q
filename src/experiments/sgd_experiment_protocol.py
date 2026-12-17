@@ -1461,6 +1461,7 @@ def build_run_config(
     n_splits: int,
     base_seed: int,
     frozen_config_hashes: Dict[str, str],
+    repetition_start: int = 1,
 ) -> Dict[str, Any]:
     config: Dict[str, Any] = {
         "run_stage": run_stage,
@@ -1472,6 +1473,7 @@ def build_run_config(
         "n_splits": n_splits,
         "base_seed": base_seed,
         "frozen_config_hashes": dict(sorted(frozen_config_hashes.items())),
+        **({"repetition_start": repetition_start} if repetition_start != 1 else {}),
         "software_version": _get_git_commit(),
         # Recomputability record: every (scenario,n,repetition) saves one common
         # train/test input npz, every successful (scenario,n,repetition,
@@ -1587,11 +1589,17 @@ def run_sgd_protocol(
     base_seed: int,
     frozen_config_paths: Dict[str, Path],
     output_dir: Path,
+    repetition_start: int = 1,
 ) -> Dict[str, int]:
     """
     Run P0/E1/E2's shared SGD protocol for every (scenario, n, repetition,
     method) combination, writing the minimal result structure under
-    `output_dir`. One method's failure is recorded in common/failures.csv
+    `output_dir`.
+
+    Repetitions repetition_start..repetitions are run (default 1..repetitions).
+    Each repetition's seeds depend only on (base_seed, scenario, n, repetition),
+    so splitting 1..R into several runs with different repetition_start gives the
+    same per-repetition results as one run over 1..R. One method's failure is recorded in common/failures.csv
     and does not stop the rest of that repetition or any other repetition.
     Requesting a disabled scenario, or a method outside
     `ALLOWED_METHODS`, fails immediately and loudly instead.
@@ -1601,6 +1609,8 @@ def run_sgd_protocol(
     repetition, method) combination requested is always run, and every row
     is always freshly appended.
     """
+    if not isinstance(repetition_start, int) or not 1 <= repetition_start <= repetitions:
+        raise ValueError(f"repetition_start must be an integer in [1, repetitions={repetitions}], got {repetition_start!r}.")
     unknown_methods = [m for m in methods if m not in ALLOWED_METHODS]
     if unknown_methods:
         raise ValueError(
@@ -1639,7 +1649,7 @@ def run_sgd_protocol(
 
     run_config = build_run_config(
         run_stage, scenario_ids, methods, sample_sizes, repetitions, test_size, n_splits, base_seed,
-        frozen_config_hashes,
+        frozen_config_hashes, repetition_start=repetition_start,
     )
     ensure_run_config(output_dir, run_config)
 
@@ -1656,7 +1666,7 @@ def run_sgd_protocol(
     for scenario_id in scenario_ids:
         scenario = scenarios[scenario_id]
         for n in sample_sizes:
-            for repetition in range(1, repetitions + 1):
+            for repetition in range(repetition_start, repetitions + 1):
                 rep_seeds = derive_repetition_seeds(base_seed, scenario_id, n, repetition)
                 train_df = scenario.generate_train(n, rep_seeds.data_seed)
                 test_df = scenario.generate_test(test_size, rep_seeds.test_seed)

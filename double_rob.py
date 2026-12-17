@@ -29,6 +29,7 @@ def run_sgd_protocol_experiment(
     q_absu_frozen_config: str = 'configs/sgd_frozen/q_absu_frozen_config.json',
     h_rw_frozen_config: str = 'configs/sgd_frozen/h_rw_frozen_config.json',
     q_rw_frozen_config: str = 'configs/sgd_frozen/q_rw_frozen_config.json',
+    rep_start: int = 1,
 ):
     """
     SGD 的 P0/E1/E2 入口：只读取已通过 confirm 的 FrozenConfig，不运行 Optuna。
@@ -39,7 +40,7 @@ def run_sgd_protocol_experiment(
     """
     print("开始 SGD P0/E1/E2 protocol 实验")
     print(f"run_stage={run_stage}, scenarios={scenarios}, methods={methods}")
-    print(f"sample_sizes={sample_sizes}, repetitions={repetitions}, test_size={test_size}, n_splits={n_splits}")
+    print(f"sample_sizes={sample_sizes}, repetitions={rep_start}..{repetitions}, test_size={test_size}, n_splits={n_splits}")
 
     frozen_config_paths = {
         "H-U": Path(h_u_frozen_config),
@@ -62,6 +63,7 @@ def run_sgd_protocol_experiment(
         base_seed=base_seed,
         frozen_config_paths=frozen_config_paths,
         output_dir=Path(output_dir),
+        repetition_start=rep_start,
     )
     print(f"完成: {summary}")
     return summary
@@ -83,7 +85,10 @@ if __name__ == "__main__":
         help=f"逗号分隔的方法, 可选 {ALLOWED_METHODS} (仅 SGD)"
     )
     parser.add_argument('--sample_sizes', type=str, default=None, help="逗号分隔的样本量, 如 '500,1000' (仅 SGD)")
-    parser.add_argument('--repetitions', type=int, default=None, help="重复数 (仅 SGD)")
+    parser.add_argument('--repetitions', type=int, default=None, help="重复数 (仅 SGD)；运行第 rep_start..repetitions 次")
+    parser.add_argument('--rep_start', type=int, default=1,
+                        help="从第几次重复开始 (默认 1)。每次重复的种子只由 base_seed、场景、n 和重复编号决定，"
+                             "把 1..R 拆成几段分别运行，结果与一次运行 1..R 逐位相同 (仅 SGD)")
     parser.add_argument('--test_size', type=int, default=None, help="独立测试集样本量 (仅 SGD)")
     parser.add_argument('--n_splits', type=int, default=5, help="cross-fitting 折数 (仅 SGD)")
     parser.add_argument('--base_seed', type=int, default=None, help="派生所有 repetition seed 的基础种子 (仅 SGD)")
@@ -127,4 +132,5 @@ if __name__ == "__main__":
         q_absu_frozen_config=args.q_absu_frozen_config,
         h_rw_frozen_config=args.h_rw_frozen_config,
         q_rw_frozen_config=args.q_rw_frozen_config,
+        rep_start=args.rep_start,
     )
