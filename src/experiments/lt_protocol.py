@@ -1,7 +1,7 @@
 """
 Light Tunnel (Causal Chamber lt_proximal_v1) analysis: cross-fitted POR, PIPW
-and PDR for NMMR-V, NMMR-V+clip, NMMR-RW, NMMR-U+clip and the full-sample V
-fit (``nmmr_vfull``), plus three reference
+and PDR for NMMR-V, NMMR-V+clip, NMMR-RW, NMMR-U+clip, NMMR-U (signed, no
+clipping) and the full-sample V fit (``nmmr_vfull``), plus three reference
 estimators, evaluated against the paired intervention measurements.
 
 Per scenario and repetition:
@@ -32,9 +32,10 @@ see ``check_full_batch_config``) minimize c * R_V with the exact gradient, with
 NMMR-RW's settings and clipping: run A (``_a``) under the mini-batch rules counted in
 pseudo-epochs, run B (``_b``, ``_b_lr3``, ``_b_lr10``) to the numerical convergence
 criterion, and ``_bval`` the lowest-validation checkpoint of run B's trajectory.
-Unlike the simulations' NMMR-U+clip, which uses the tuned H-U / Q-U
-configurations, the U+clip here keeps the V architecture and optimizer
-settings and switches only the loss to the in-batch U-statistic. The NMMR
+Unlike the simulations' NMMR-U and NMMR-U+clip, which use the tuned H-U / Q-U
+configurations, the U fits here keep the V architecture and optimizer
+settings and switch only the loss to the in-batch U-statistic; NMMR-U is
+NMMR-U+clip without the output clipping. The NMMR
 methods share the initialization seeds and the batch order (seeds derived
 from one tag, ``INIT_TAG``), unlike the simulations, where each method
 derives its own.
@@ -69,7 +70,7 @@ from src.models.experiment_common import output_clip_levels
 from src.utils import get_device, make_seed_bundle
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-NMMR_METHODS = ("nmmr_v", "nmmr_v_clip", "nmmr_c", "nmmr_u_clip", "nmmr_vfull",
+NMMR_METHODS = ("nmmr_v", "nmmr_v_clip", "nmmr_c", "nmmr_u_clip", "nmmr_u", "nmmr_vfull",
                 "nmmr_vfb_a", "nmmr_vfb_b", "nmmr_vfb_bval", "nmmr_vfb_b_lr3", "nmmr_vfb_b_lr10",
                 "nmmr_vfb_b_lbfgs", "nmmr_vfb_b_slow")
 REFERENCE_METHODS = ("naive", "ols_x", "backdoor_u")
@@ -106,15 +107,15 @@ def load_v_configs(frozen_dir: Path = FROZEN_DIR, n_splits: int = DEFAULT_N_SPLI
 def lt_param_overrides(method: str, n: int) -> Dict[str, Any]:
     """
     S1's per-method overrides, with the H clip level on the standardized
-    outcome scale. NMMR-U+clip additionally switches both losses to the
-    in-batch U-statistic (diagonal weight 0) on the V configurations.
+    outcome scale. NMMR-U and NMMR-U+clip switch both losses to the in-batch
+    U-statistic (diagonal weight 0) on the V configurations; only U+clip clips.
     """
     if method not in NMMR_METHODS:
         raise ValueError(f"Unknown NMMR method {method!r}; expected one of {NMMR_METHODS}.")
     overrides = nmmr_method_param_overrides(method, n)
     if "h_output_clip" in overrides:
         overrides["h_output_clip"] = H_CLIP_STD
-    if method == "nmmr_u_clip":
+    if method in ("nmmr_u", "nmmr_u_clip"):
         overrides.update(use_u_statistic=True, loss_name="U_statistic")
     return overrides
 
